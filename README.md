@@ -8,7 +8,7 @@ Waters RAW or mzML data and calibrating drift time to collision cross section
 (CCS). Start it from the repository root:
 
 ```sh
-python ims_convert_py/main_convert.py
+python main_convert.py
 ```
 
 Dependencies: NumPy, pandas, SciPy, matplotlib and PyQt6; pyteomics and lxml
@@ -42,6 +42,15 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
    `ccs he` are retained when editing and saving the table. **Linear uses the selected
    `ccs N2` or `ccs he` column, both in nm².** Use commas or tabs
    as separators because `ccs N2` contains a space.
+
+   **Do not rename the required column headers:** keep `dt`, `m/z`, `z`, and
+   `ccs N2` exactly as written, including capitalization and internal spaces.
+   For Linear calibration with He output, also keep the header `ccs he` exactly
+   as written. For example, `DT`, `mz`, `charge`, `CCS N2`, and `ccs He` are not
+   recognized substitutes. Do not add units to these headers; enter values in
+   the units specified above. You may edit the data rows, reorder columns, and
+   keep extra metadata columns.
+
 2. Open **Instrument settings** and enter the acquisition values from the
    instrument's `.extern` file. Initial values are illustrative defaults,
    not values read from your data file.
@@ -77,15 +86,51 @@ no file I/O or plotting.
 `ccs_n2_he` supplies the empirical conversion when He output is selected
 for Power/Blend. Linear instead fits the explicitly selected reference column.
 
+## Included example
+
+The [`Example/`](Example/) folder contains a sample acquisition and calibration
+files for trying the complete workflow:
+
+| File | Purpose |
+| --- | --- |
+| [`ccs_calibration.csv`](Example/ccs_calibration.csv) | Nine calibration rows, including nitrogen and helium reference CCS values. Keep the column headers unchanged. |
+| [`instrument_settings.json`](Example/instrument_settings.json) | Instrument settings that can be loaded through the settings dialog. |
+| [`UB_IMS_MS_300-4000.raw/`](Example/UB_IMS_MS_300-4000.raw/) | Ubiquitin RAW acquisition for testing direct RAW loading and plotting. |
+
+To run the example:
+
+1. From the repository root, start the application with `python main_convert.py`.
+2. Open **Instrument settings**, click **Load settings…**, select
+   `Example/instrument_settings.json`, and click **OK** to apply the settings.
+3. Click **Load calibration** and select `Example/ccs_calibration.csv`. Leave
+   all nine **Use** boxes checked. Select **Power law** and **CCS output: N₂**,
+   then click **Fit calibration**.
+4. Click **Load .raw** and select the complete
+   `Example/UB_IMS_MS_300-4000.raw` folder, not an individual file inside it.
+5. After loading finishes, set **m/z minimum** to `1426.84`, **m/z maximum** to
+   `1429.24`, **m/z step** to `0.001`, **Ion m/z** to `1428.3333`, and
+   **Charge z** to `6` for the ubiquitin 6+ example. Set Ion m/z after the range
+   bounds, because changing the bounds resets it to their midpoint. Loading a
+   file initially selects its full mass range, so apply this window afterward.
+6. Inspect the drift-time distribution and mass spectrum. Use **Pop out CCS**
+   to view the converted distribution and **Save CCS** to export CCS in Å²
+   with normalized intensity. With **Auto pop-out CCS** enabled, the CCS window
+   opens automatically once conversion is available.
+
+These files demonstrate the workflow. For your own measurements, use the
+appropriate acquisition settings and calibrants rather than treating the
+example calibration as universal. Calibration-table CCS values are in nm²;
+exported CCS values are in Å².
+
 ## Direct Waters RAW input
 
 The NumPy RAW reader is included in `calibration_ccs_function.py`.
 `IMSData` detects `.raw` and `.mzML` extensions automatically:
 
 ```python
-from ims_convert_py.calibration_ccs_function import IMSData
+from calibration_ccs_function import IMSData
 
-data = IMSData("sample.raw", raw_function=1)
+data = IMSData("Example/UB_IMS_MS_300-4000.raw", raw_function=1)
 data.read()
 data.process([1426.84, 1429.24, 0.001])
 ims = data.processed_data["ims"]  # dt (ms), intensity
@@ -103,6 +148,12 @@ Supported RAW layout: validated SYNAPT-G2 uncompressed three-array IND/CDT,
 STS and `_extern.inf`; m/z calibration comes from `_HEADER.TXT`. Drift bins are
 checked against DAT intensities for every scan. Unsupported layouts, missing
 timing or inconsistent data produce an error, with no fallback conversion.
+CDT point flags `0x00` and `0xFF` are accepted and preserved in
+`IMSData.raw_data.point_flags`, aligned with the flat m/z and intensity arrays.
+The physical meaning of `0xFF` is unverified; no intensity correction or point
+filtering is applied based on it. Stored intensities including flagged points
+must reproduce the DAT spectrum exactly for every scan. Other flag values
+remain unsupported and produce an error reporting the scan and flag value.
 Functions without compatible scan indices and valid drift-time metadata are
 not supported.
 No additional lock-mass correction is applied. CCS instrument parameters still

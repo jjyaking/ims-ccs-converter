@@ -61,6 +61,9 @@ class RawIMS:
     mz[offsets[k]:offsets[k+1]] is bin spectrum k. Empty bins have equal offsets.
     dt_ms has shape (n_scans, n_bins); rt_s has shape (n_scans,).
     profile_* stores the drift-summed DAT spectra, including zero flanks.
+    point_flags preserves the CDT byte for each point, aligned with mz and
+    intensity. Observed values 0x00 and 0xFF are retained without assigning a
+    physical meaning or changing intensities. None is allowed for legacy callers.
     """
     mz: np.ndarray
     intensity: np.ndarray
@@ -70,6 +73,7 @@ class RawIMS:
     profile_mz: np.ndarray
     profile_intensity: np.ndarray
     profile_offsets: np.ndarray
+    point_flags: np.ndarray = None
 
 
 def _raw_index(ind, cdt_size):
@@ -188,6 +192,7 @@ def read_raw_ims(raw_path, function=1, progress_callback=None):
     per-scan DAT validation. There are no Python loops/objects per bin or point.
     Only the verified uncompressed three-array IND / profile DAT variant is
     supported. Other variants fail instead of falling back to another reader.
+    CDT flags 0x00 and 0xFF are preserved; all scans must still reproduce DAT.
     """
     if not Path(raw_path).is_dir():
         raise ValueError('A Waters .raw acquisition must be a directory.')
@@ -214,6 +219,7 @@ def read_raw_ims(raw_path, function=1, progress_callback=None):
     scan_offsets = offsets[::bins]
     masses = np.empty(offsets[-1], dtype=float)
     intensities = np.empty(offsets[-1], dtype=np.uint32)
+    point_flags = np.empty(offsets[-1], dtype=np.uint8)
     with files[stem + '.cdt'].open('rb') as cdt:
         for j in range(len(rows)):
             lo, hi = scan_offsets[j:j + 2]
@@ -223,8 +229,15 @@ def read_raw_ims(raw_path, function=1, progress_callback=None):
                 raise ValueError(f"Scan {j + 1}: truncated CDT")
             tof = np.frombuffer(data, '<u4', count=n)
             intensity = np.frombuffer(data, '<u4', count=n, offset=n * 4)
-            if np.any(np.frombuffer(data, 'u1', count=n, offset=n * 8)):
-                raise ValueError(f"Scan {j + 1}: nonzero CDT flags have not been decoded")
+            flags = np.frombuffer(data, 'u1', count=n, offset=n * 8)
+            unsupported = (flags != 0x00) & (flags != 0xFF)
+            if np.any(unsupported):
+                values = ', '.join(f'0x{value:02X}' for value in np.unique(flags[unsupported]))
+                raise ValueError(f"Scan {j + 1}: unsupported CDT point flags: {values}")
+            # 0xFF occurs in the supported uncompressed layout. Its physical
+            # meaning is unverified, but stored intensities including flagged
+            # points reproduce DAT exactly in the validated acquisitions.
+            # Preserve the bytes and retain the per-scan DAT check below.
             # Permit TOF resets only at bin boundaries, including repeated empty bins.
             boundary = np.zeros(max(n - 1, 0), dtype=bool)
             ends = np.cumsum(counts[j])
@@ -241,9 +254,11 @@ def read_raw_ims(raw_path, function=1, progress_callback=None):
                 raise ValueError(f"Scan {j + 1}: drift bins do not reproduce DAT intensity")
             masses[lo:hi] = x[nonzero][inverse]
             intensities[lo:hi] = intensity
+            point_flags[lo:hi] = flags
             if progress_callback is not None and (j == 0 or (j + 1) % 10 == 0 or j + 1 == len(rows)):
                 progress_callback((j + 1) * bins)
-    return RawIMS(masses, intensities, offsets, dt, rt.astype(float), pmz, pint, poff)
+    return RawIMS(masses, intensities, offsets, dt, rt.astype(float), pmz, pint, poff,
+                  point_flags=point_flags)
 
 
 def process_raw_ims(data, mz_range):
