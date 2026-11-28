@@ -1,0 +1,551 @@
+# -*- coding: utf-8 -*-
+# Author: jjyaking
+"""IMS-MS extraction and CCS calibration application."""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSignalBlocker
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QFileDialog, QDialog,
+                             QTableWidgetItem, QMessageBox, QProgressDialog)
+
+if __package__:
+    from .convert_gui import Ui_Form, Ui_InstrumentDialog
+    from .Ui_child_fig import Ui_child1
+    from .calibration_ccs_function import (
+        IMSData, IMSCalibration, CALIBRATION_COLUMNS, default_instrument,
+        read_calibration, validate_calibration, residual_power, ccs_to_v,
+        v_to_tc, tc_to_td, td_to_tc, ccs_n2_he)
+else:
+    from convert_gui import Ui_Form, Ui_InstrumentDialog
+    from Ui_child_fig import Ui_child1
+    from calibration_ccs_function import (
+        IMSData, IMSCalibration, CALIBRATION_COLUMNS, default_instrument,
+        read_calibration, validate_calibration, residual_power, ccs_to_v,
+        v_to_tc, tc_to_td, td_to_tc, ccs_n2_he)
+
+
+class IMSLoader(QThread):
+    progress = pyqtSignal(str)
+    loaded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, filename, mass_range, parent=None):
+        super().__init__(parent)
+        self.filename = filename
+        self.mass_range = mass_range
+
+    def run(self):
+        try:
+            data = IMSData(self.filename)
+            source = 'RAW' if Path(self.filename).suffix.lower() == '.raw' else 'mzML'
+            data.read(progress_callback=lambda count: self.progress.emit(
+                f'Reading {source}… {count:,} spectra scanned'))
+            self.progress.emit('Checking the file’s m/z range…')
+            mass_range = data.file_mass_range(step=self.mass_range[2])
+            self.progress.emit('Extracting drift-time and mass spectra…')
+            data.process(mass_range)
+            self.loaded.emit(data)
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class MyMainForm(QMainWindow, Ui_Form):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setupUi(self)
+        self.setWindowTitle('IMS / CCS Converter')
+        self.filepath = str(Path.cwd())
+        self.fname = ''
+        self.instrument = default_instrument()
+        self.ims_data = None
+        self.calibration = None
+        self.ccs_np = np.empty((0, 2))
+        self.mass_np = np.empty((0, 2))
+        self.ccs_dialog = None
+        self.loader = None
+        self._updating_plots = False
+        self._mass_view_dragging = False
+        self._mass_view_timer = QTimer(self)
+        self._mass_view_timer.setSingleShot(True)
+        self._mass_view_timer.setInterval(250)
+        self._mass_view_timer.timeout.connect(self.apply_mass_view_range)
+        self.widget_2figs.set_auto_scale_y(True)
+        self.setup_connections()
+        self.clear_ccs_plot('Load calibration and IMS data to plot CCS.')
+        self.statusBar().showMessage('Set instrument parameters to match the acquisition.')
+
+    def setup_connections(self):
+        self.load_raw_action.triggered.connect(self.load_raw)
+        self.load_mzml_action.triggered.connect(self.load_tofms)
+        self.load_calib_buttom.clicked.connect(self.load_calibration)
+        self.save_calibration_button.clicked.connect(self.save_mass_list)
+        self.ass_clear_table_buttom.clicked.connect(self.clear_table)
+        self.ass_add_table_buttom.clicked.connect(self.add_one_row)
+        self.remove_row_button.clicked.connect(self.remove_selected_rows)
+        self.ass_fit_buttom.clicked.connect(self.fit_new_mass)
+        self.update_buttom.clicked.connect(self.update_tof_plot)
+        self.save_ccs_button.clicked.connect(self.save_mass)
+        self.popout_button.clicked.connect(self.fig_pop_plot)
+        self.auto_popout_checkbox.toggled.connect(self.auto_popout_changed)
+        self.instrument_button.clicked.connect(self.edit_instrument)
+        self.method_combo.currentIndexChanged.connect(self.calibration_method_changed)
+        self.ccs_gas_combo.currentIndexChanged.connect(self.calibration_method_changed)
+        self.mass_list_tableWidget.itemChanged.connect(self.invalidate_calibration)
+        for widget in (self.mass_min_input, self.mass_max_input):
+            widget.valueChanged.connect(self.mass_range_changed)
+        for widget in (self.target_mz_input, self.mass_step_input, self.charge_input):
+            widget.valueChanged.connect(self.update_tof_plot)
+        self.charge_input.lineEdit().textEdited.connect(self.charge_text_edited)
+        canvas = self.widget_2figs.canvas1
+        canvas.ax_ms.callbacks.connect('xlim_changed', self.mass_view_changed)
+        canvas.mpl_connect('button_press_event', self.mass_view_press)
+        canvas.mpl_connect('button_release_event', self.mass_view_release)
+
+    def mass_view_press(self, event):
+        if event.inaxes is self.widget_2figs.canvas1.ax_ms and self.widget_2figs.nav.mode:
+            self._mass_view_dragging = True
+
+    def mass_view_release(self, event):
+        if self._mass_view_dragging:
+            self._mass_view_dragging = False
+            self.mass_view_changed(self.widget_2figs.canvas1.ax_ms)
+
+    def mass_view_changed(self, axes):
+        if self._updating_plots or self.ims_data is None or self.loader is not None:
+            return
+        self._mass_view_timer.start()
+
+    def apply_mass_view_range(self):
+        """Apply a completed mass-axis zoom/pan once, without signal recursion."""
+        if (self._updating_plots or self._mass_view_dragging
+                or self.ims_data is None or self.loader is not None):
+            return
+        limits = self.widget_2figs.canvas1.ax_ms.get_xlim()
+        if not np.all(np.isfinite(limits)):
+            return
+        low, high = sorted(limits)
+        low = round(max(self.mass_min_input.minimum(), low), self.mass_min_input.decimals())
+        high = round(min(self.mass_max_input.maximum(), high), self.mass_max_input.decimals())
+        if low >= high or (low == self.mass_min_input.value() and high == self.mass_max_input.value()):
+            return
+        with QSignalBlocker(self.mass_min_input), QSignalBlocker(self.mass_max_input), QSignalBlocker(self.target_mz_input):
+            self.mass_min_input.setValue(low)
+            self.mass_max_input.setValue(high)
+            self.target_mz_input.setValue((low + high) / 2)
+        self.update_tof_plot()
+
+    def mass_range_changed(self, *_):
+        low, high = self.mass_min_input.value(), self.mass_max_input.value()
+        if low < high:
+            self.target_mz_input.blockSignals(True)
+            try:
+                self.target_mz_input.setValue((low + high) / 2)
+            finally:
+                self.target_mz_input.blockSignals(False)
+        self.update_tof_plot()
+
+    def charge_text_edited(self, text):
+        # Clearing a spin box normally restores its last number on focus loss.
+        # Reset to the unset sentinel instead, so an old charge cannot be reused.
+        if not text.strip():
+            self.charge_input.setValue(0)
+
+    def report_error(self, error):
+        self.statusBar().showMessage(str(error))
+        QMessageBox.warning(self, 'IMS / CCS Converter', str(error))
+
+    def choose_file(self, title, filters):
+        filename, _ = QFileDialog.getOpenFileName(self, title, self.filepath, filters)
+        if filename:
+            self.filepath = str(Path(filename).parent)
+        return filename
+
+    def load_calibration(self):
+        filename = self.choose_file('Load CCS calibration',
+                                    'Calibration tables (*.csv *.tsv *.txt *.dat);;All files (*)')
+        if not filename:
+            return
+        try:
+            frame = read_calibration(filename)
+            self.update_table(frame)
+            self.calibration_file_input.setText(Path(filename).name)
+            self.calibration_file_input.setCursorPosition(0)
+            self.calibration_file_input.setToolTip(str(Path(filename).resolve()))
+            self.fit_new_mass()
+        except (ValueError, OSError, KeyError, pd.errors.ParserError) as error:
+            self.report_error(error)
+
+    def update_table(self, frame):
+        enabled = frame.get('Use', pd.Series(True, index=frame.index))
+        enabled = enabled.map(lambda value: str(value).strip().lower() not in ('false', '0', 'no'))
+        frame = frame.drop(columns=['Use'], errors='ignore')
+        table = self.mass_list_tableWidget
+        table.blockSignals(True)
+        try:
+            table.setColumnCount(len(frame.columns) + 1)
+            table.setHorizontalHeaderLabels(['Use', *frame.columns])
+            table.setRowCount(len(frame))
+            for row, values in enumerate(frame.itertuples(index=False, name=None)):
+                table.setItem(row, 0, self.calibration_use_item(bool(enabled.iloc[row])))
+                for column, value in enumerate(values, start=1):
+                    item = QTableWidgetItem('' if pd.isna(value) else str(value))
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    table.setItem(row, column, item)
+        finally:
+            table.blockSignals(False)
+        self.invalidate_calibration()
+
+    @staticmethod
+    def calibration_use_item(enabled=True):
+        item = QTableWidgetItem()
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable |
+                      Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked)
+        item.setToolTip('Include this point in the calibration fit. Click Fit calibration after changing.')
+        return item
+
+    def calibration_frame(self, selected_only=True):
+        table = self.mass_list_tableWidget
+        columns = [table.horizontalHeaderItem(i).text() for i in range(1, table.columnCount())]
+        enabled = [table.item(row, 0) is not None and
+                   table.item(row, 0).checkState() == Qt.CheckState.Checked
+                   for row in range(table.rowCount())]
+        rows = [[table.item(row, column).text() if table.item(row, column) else ''
+                 for column in range(1, table.columnCount())]
+                for row in range(table.rowCount()) if not selected_only or enabled[row]]
+        if selected_only and len(rows) < 2:
+            raise ValueError('Select at least two calibration points in the Use column.')
+        row_numbers = [row + 1 for row in range(table.rowCount())
+                       if not selected_only or enabled[row]]
+        frame = validate_calibration(pd.DataFrame(rows, columns=columns, index=row_numbers))
+        if not selected_only:
+            frame.insert(0, 'Use', enabled)
+        return frame
+
+    def invalidate_calibration(self, *_):
+        self.calibration = None
+        self.clear_ccs_plot('Calibration changed. Click Fit calibration.')
+        canvas = self.widget_figs_fit.canvas1
+        message = ('Click Fit calibration to update the curve.'
+                   if self.mass_list_tableWidget.rowCount()
+                   else 'Load a calibration table to get started.')
+        canvas.show_empty(canvas.ax, 'Calibration fit', message)
+
+    def clear_table(self):
+        self.mass_list_tableWidget.setRowCount(0)
+        self.invalidate_calibration()
+
+    def add_one_row(self):
+        table = self.mass_list_tableWidget
+        with QSignalBlocker(table):
+            row = table.rowCount()
+            table.insertRow(row)
+            table.setItem(row, 0, self.calibration_use_item())
+        self.invalidate_calibration()
+
+    def remove_selected_rows(self):
+        table = self.mass_list_tableWidget
+        rows = sorted({index.row() for index in table.selectedIndexes()}, reverse=True)
+        if not rows:
+            self.statusBar().showMessage('Select a calibration row or cell to remove.')
+            return
+        for row in rows:
+            table.removeRow(row)
+        self.invalidate_calibration()
+
+    def fit_new_mass(self):
+        self.invalidate_calibration()
+        try:
+            calibration = IMSCalibration(self.calibration_frame(), self.instrument,
+                                         linear_gas=self.ccs_gas_combo.currentData())
+            result = calibration.fit(self.method_combo.currentData())
+            self.calibration = calibration
+            self.plot_calibration()
+            params = ', '.join(f'{value:.6g}' for value in result.x)
+            self.statusBar().showMessage(f'{self.method_combo.currentText()} fitted: {params}')
+            self.update_tof_plot()
+        except (ValueError, RuntimeError, KeyError, FloatingPointError) as error:
+            self.report_error(error)
+
+    def calibration_method_changed(self, *_):
+        if self.mass_list_tableWidget.rowCount():
+            self.fit_new_mass()
+        else:
+            self.invalidate_calibration()
+
+    def edit_instrument(self):
+        dialog = QDialog(self)
+        ui = Ui_InstrumentDialog()
+        ui.setupUi(dialog, self.instrument)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.instrument = SimpleNamespace(**{key: widget.value() for key, widget in ui.inputs.items()})
+            self.calibration_method_changed()
+
+    def plot_calibration(self):
+        cal = self.calibration
+        frame = cal.cal_data
+        td, mz, z = (frame[key].to_numpy() for key in ('dt', 'm/z', 'z'))
+        omega = frame['ccs N2'].to_numpy() * 100
+        params = cal.fit_results[cal.method].x
+        ax = self.widget_figs_fit.canvas1.ax
+        ax.clear()
+        ax.set_axis_on()
+        ax.set_navigate(True)
+        if cal.method == 'linear':
+            corrected = td_to_tc(td, mz, cal.inst)
+            helium = cal.linear_reference_ccs()
+            x = np.linspace(corrected.min(), corrected.max(), 200)
+            slope, intercept = params
+            ax.plot(corrected, helium, 'o', label='Calibrants')
+            point_x, point_y = corrected, helium
+            ax.plot(x, slope*x + intercept, '-', label='Linear fit')
+            r_squared = cal.fit_results['linear'].r_squared
+            ax.set_title(f'CCS = {slope:.4g} × dt′ {intercept:+.4g}\nR² = {r_squared:.4f}', fontsize=8)
+            ax.set_xlabel('EDC-corrected drift time (ms)', fontsize=8)
+            gas = 'He' if cal.ccs_gas == 'He' else 'N₂'
+            ax.set_ylabel(f'CCS {gas} (Å²)', fontsize=8)
+        else:
+            if cal.method == 'power':
+                ax.set_title(f'Power law: a={params[0]:.5g}, b={params[1]:.5g}', fontsize=8)
+                observed = omega
+                predicted = residual_power(params, td, omega, mz, z, cal.inst) + omega
+                label = 'CCS N₂ (Å²)'
+            else:
+                g, t0 = params
+                predicted = tc_to_td(v_to_tc(ccs_to_v(omega, mz, z, 1, g, cal.inst), t0, cal.inst), mz, cal.inst)
+                observed = td
+                label = 'Drift time (ms)'
+            low, high = min(observed.min(), predicted.min()), max(observed.max(), predicted.max())
+            ax.plot([low, high], [low, high], '--', color='gray')
+            ax.plot(observed, predicted, 'o')
+            point_x, point_y = observed, predicted
+            ax.set_xlabel('Reference ' + label, fontsize=8)
+            ax.set_ylabel('Fitted ' + label, fontsize=8)
+        for row_number, x_value, y_value in zip(frame.index, point_x, point_y):
+            ax.annotate(str(row_number), (x_value, y_value), xytext=(6, 6),
+                        textcoords='offset points', fontsize=8,
+                        ha='left', va='bottom',
+                        bbox=dict(facecolor='white', edgecolor='none', alpha=0.7, pad=0.5))
+        ax.margins(x=0.10, y=0.12)
+        ax.tick_params(labelsize=8)
+        self.widget_figs_fit.canvas1.fig.set_layout_engine('tight')
+        self.widget_figs_fit.canvas1.draw_idle()
+
+    def load_tofms(self):
+        if self.loader is not None:
+            return
+        self.loadtof_buttom.setDefaultAction(self.load_mzml_action)
+        filename = self.choose_file('Load IMS-MS data', 'mzML files (*.mzML *.mzml);;All files (*)')
+        if not filename:
+            return
+        self.start_ims_loading(filename)
+
+    def load_raw(self):
+        if self.loader is not None:
+            return
+        self.loadtof_buttom.setDefaultAction(self.load_raw_action)
+        filename = QFileDialog.getExistingDirectory(
+            self, 'Select a Waters .raw acquisition folder', self.filepath)
+        if not filename:
+            return
+        if Path(filename).suffix.lower() != '.raw':
+            self.report_error('Select the .raw acquisition folder itself, not its parent folder.')
+            return
+        self.filepath = str(Path(filename).parent)
+        self.start_ims_loading(filename)
+
+    def start_ims_loading(self, filename):
+        if self.loader is not None:
+            return
+        mass_range = (self.mass_min_input.value(), self.mass_max_input.value(),
+                      self.mass_step_input.value())
+        self.loading_dialog = QProgressDialog('Opening IMS data…', '', 0, 0, self)
+        self.loading_dialog.setWindowTitle('Loading IMS-MS data')
+        self.loading_dialog.setCancelButton(None)
+        self.loading_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.loading_dialog.setMinimumDuration(0)
+        self.centralWidget().setEnabled(False)
+        self.loader = IMSLoader(filename, mass_range, self)
+        self.loader.progress.connect(self.loading_dialog.setLabelText)
+        self.loader.loaded.connect(self.ims_loaded)
+        self.loader.failed.connect(self.ims_failed)
+        self.loader.finished.connect(self.ims_loading_finished)
+        self.loading_dialog.show()
+        self.loader.start()
+
+    def ims_loaded(self, data):
+        self.loading_dialog.setLabelText('Updating plots…')
+        low, high, _ = data.mz_range
+        with QSignalBlocker(self.mass_min_input), QSignalBlocker(self.mass_max_input), QSignalBlocker(self.target_mz_input):
+            self.mass_min_input.setValue(low)
+            self.mass_max_input.setValue(high)
+            self.target_mz_input.setValue((low + high) / 2)
+        self.ims_data = data
+        self.widget_2figs.nav.setEnabled(True)
+        self.widget_2figs.nav.show()
+        self.fname = data.filename
+        self.toffile_name.setText(self.fname)
+        self.toffile_name.setToolTip(self.fname)
+        self.toffile_name.setCursorPosition(len(self.fname))
+        self.update_tof_plot(processed=True)
+
+    def ims_failed(self, message):
+        self.loading_dialog.close()
+        self.report_error(message)
+
+    def ims_loading_finished(self):
+        self.loading_dialog.close()
+        self.loading_dialog.deleteLater()
+        self.centralWidget().setEnabled(True)
+        self.loader.deleteLater()
+        self.loader = None
+
+    def closeEvent(self, event):
+        if self.loader is not None:
+            self.statusBar().showMessage('Please wait for IMS data loading to finish before closing.')
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def update_tof_plot(self, *_, processed=False):
+        self._mass_view_timer.stop()
+        self.clear_ccs_plot('Load and fit calibration to plot CCS.')
+        if self.ims_data is None:
+            return
+        canvas = self.widget_2figs.canvas1
+        self._updating_plots = True
+        canvas.ax.clear()
+        canvas.ax_ms.clear()
+        canvas.ax.set_axis_on()
+        canvas.ax_ms.set_axis_on()
+        canvas.ax.set_navigate(True)
+        canvas.ax_ms.set_navigate(True)
+        self.mass_np = np.empty((0, 2))
+        try:
+            low, high = self.mass_min_input.value(), self.mass_max_input.value()
+            if not processed:
+                self.ims_data.process((low, high, self.mass_step_input.value()))
+            ims = self.ims_data.processed_data['ims']
+            canvas.ax.plot(ims['dt'], ims['intensity'])
+            canvas.ax.set_title(f'Drift-time distribution · m/z {low:g}–{high:g}')
+            ms = self.ims_data.processed_data['ms']
+            self.mass_np = ms[['mz', 'intensity']].to_numpy()
+            canvas.ax_ms.plot(self.mass_np[:, 0], self.mass_np[:, 1])
+            canvas.ax_ms.set_xlim(low, high)
+            charge = self.charge_input.value()
+            if charge <= 0:
+                self.clear_ccs_plot('Set Charge z to a positive integer to convert drift time to CCS.')
+                return
+            if self.calibration is not None:
+                mz = self.target_mz_input.value()
+                if not low <= mz <= high:
+                    raise ValueError('Ion m/z must lie inside the selected mass range.')
+                converter = self.calibration.converter((mz, charge))
+                if self.calibration.ccs_gas == 'N2' and self.ccs_gas_combo.currentData() == 'He':
+                    self.ims_data.ccs_converter = lambda td: ccs_n2_he(converter(td))
+                else:
+                    self.ims_data.ccs_converter = converter
+                self.ims_data.convert_ims()
+                self.ccs_np = self.ims_data.converted_ims
+                self.save_ccs_button.setEnabled(bool(self.ccs_np.size))
+                self.popout_button.setEnabled(bool(self.ccs_np.size))
+                self.statusBar().showMessage(
+                    f'{self.method_combo.currentText()} · m/z {low:g}–{high:g} · '
+                    f'{self.ims_data.excluded_points} drift-time points outside the valid CCS domain')
+                self.update_popup()
+                if self.auto_popout_checkbox.isChecked() and (self.ccs_dialog is None or not self.ccs_dialog.isVisible()):
+                    self.fig_pop_plot()
+        except (ValueError, RuntimeError, KeyError, FloatingPointError) as error:
+            self.clear_ccs_plot(str(error))
+            self.statusBar().showMessage(str(error))
+        finally:
+            canvas.ax.set_xlabel('Drift time (ms)')
+            canvas.ax.set_ylabel('Intensity (a.u.)')
+            canvas.ax_ms.set_xlabel('m/z')
+            canvas.ax_ms.set_ylabel('Intensity (a.u.)')
+            # Axes.clear() replaces its callback registry; reconnect each redraw.
+            canvas.ax_ms.callbacks.connect('xlim_changed', self.mass_view_changed)
+            self._updating_plots = False
+            canvas.draw_idle()
+
+    def clear_ccs_plot(self, message):
+        self.ccs_np = np.empty((0, 2))
+        if self.ims_data is not None:
+            self.ims_data.converted_ims = None
+            self.ims_data.ccs_converter = None
+        self.statusBar().showMessage(message)
+        self.save_ccs_button.setEnabled(False)
+        self.popout_button.setEnabled(False)
+        self.update_popup()
+
+    def draw_ccs(self, ax):
+        ax.clear()
+        if self.ccs_np.size:
+            ax.plot(self.ccs_np[:, 0], self.ccs_np[:, 1])
+        gas = 'He' if self.ccs_gas_combo.currentData() == 'He' else 'N₂'
+        ax.set_xlabel(f'CCS {gas} (Å²)')
+        ax.set_ylabel('Normalized intensity')
+        charge_label = (f'z={self.charge_input.value()}' if self.charge_input.value() > 0
+                        else 'charge not set')
+        ax.set_title(f'{self.method_combo.currentText()} · ion m/z {self.target_mz_input.value():g}, '
+                     f'{charge_label}')
+        self.save_ccs_button.setEnabled(bool(self.ccs_np.size))
+        self.popout_button.setEnabled(bool(self.ccs_np.size))
+
+    def update_popup(self):
+        if self.ccs_dialog is not None:
+            self.draw_ccs(self.ccs_ui.widget_child.canvas1.ax)
+            self.ccs_ui.widget_child.canvas1.draw_idle()
+            self.ccs_dialog.setWindowTitle(Path(self.fname).name + ' — CCS')
+
+    def auto_popout_changed(self, enabled):
+        if enabled:
+            self.fig_pop_plot()
+        elif self.ccs_dialog is not None:
+            self.ccs_dialog.hide()
+
+    def fig_pop_plot(self):
+        if not self.ccs_np.size:
+            return
+        if self.ccs_dialog is None:
+            self.ccs_dialog = QDialog(self)
+            self.ccs_ui = Ui_child1()
+            self.ccs_ui.setupUi(self.ccs_dialog)
+        self.update_popup()
+        self.ccs_dialog.show()
+        self.ccs_dialog.raise_()
+
+    def save_mass_list(self):
+        try:
+            frame = self.calibration_frame(selected_only=False)
+            filename, _ = QFileDialog.getSaveFileName(self, 'Save calibration table',
+                                                      str(Path(self.filepath) / 'ccs_calibration.csv'),
+                                                      'CSV (*.csv);;TSV (*.tsv)')
+            if filename:
+                frame.to_csv(filename, index=False, sep='\t' if filename.lower().endswith('.tsv') else ',')
+        except (ValueError, OSError) as error:
+            self.report_error(error)
+
+    def save_mass(self):
+        if not self.ccs_np.size:
+            return
+        gas = self.ccs_gas_combo.currentData()
+        suffix = '_ccs_he_d.dat' if gas == 'He' else '_ccs_d.dat'
+        default = Path(self.fname).with_name(Path(self.fname).stem + suffix)
+        filename, _ = QFileDialog.getSaveFileName(self, 'Save CCS spectrum', str(default),
+                                                 'Data (*.dat);;Text (*.txt)')
+        if filename:
+            try:
+                np.savetxt(filename, self.ccs_np, header=f'CCS_{gas}_Angstrom_squared normalized_intensity')
+            except OSError as error:
+                self.report_error(error)
+
+
+if __name__ == '__main__':
+    app = QApplication(sys.argv)
+    window = MyMainForm()
+    window.show()
+    sys.exit(app.exec())
