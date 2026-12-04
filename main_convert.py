@@ -45,7 +45,8 @@ class IMSLoader(QThread):
                 f'Reading {source}… {count:,} spectra scanned'))
             self.progress.emit('Checking the file’s m/z range…')
             mass_range = data.file_mass_range(step=self.mass_range[2])
-            self.progress.emit('Extracting drift-time and mass spectra…')
+            self.progress.emit('Extracting drift-time and mass spectra…' if data.has_ims
+                               else 'No IMS data found; extracting mass spectrum…')
             data.process(mass_range)
             self.loaded.emit(data)
         except Exception as error:
@@ -384,6 +385,8 @@ class MyMainForm(QMainWindow, Ui_Form):
             self.mass_max_input.setValue(high)
             self.target_mz_input.setValue((low + high) / 2)
         self.ims_data = data
+        for widget in (self.target_mz_input, self.charge_input, self.auto_popout_checkbox):
+            widget.setEnabled(data.has_ims)
         self.widget_2figs.nav.setEnabled(True)
         self.widget_2figs.nav.show()
         self.fname = data.filename
@@ -428,13 +431,20 @@ class MyMainForm(QMainWindow, Ui_Form):
             low, high = self.mass_min_input.value(), self.mass_max_input.value()
             if not processed:
                 self.ims_data.process((low, high, self.mass_step_input.value()))
-            ims = self.ims_data.processed_data['ims']
-            canvas.ax.plot(ims['dt'], ims['intensity'])
-            canvas.ax.set_title(f'Drift-time distribution · m/z {low:g}–{high:g}')
+            if self.ims_data.has_ims:
+                ims = self.ims_data.processed_data['ims']
+                canvas.ax.plot(ims['dt'], ims['intensity'])
+                canvas.ax.set_title(f'Drift-time distribution · m/z {low:g}–{high:g}')
+            else:
+                canvas.show_empty(canvas.ax, 'MS-only data',
+                                  'No ion-mobility data found. The mass spectrum is shown below.')
             ms = self.ims_data.processed_data['ms']
             self.mass_np = ms[['mz', 'intensity']].to_numpy()
             canvas.ax_ms.plot(self.mass_np[:, 0], self.mass_np[:, 1])
             canvas.ax_ms.set_xlim(low, high)
+            if not self.ims_data.has_ims:
+                self.clear_ccs_plot('MS-only data loaded. Drift time and CCS conversion are unavailable.')
+                return
             charge = self.charge_input.value()
             if charge <= 0:
                 self.clear_ccs_plot('Set Charge z to a positive integer to convert drift time to CCS.')
@@ -482,7 +492,13 @@ class MyMainForm(QMainWindow, Ui_Form):
         self.update_popup()
 
     def draw_ccs(self, ax):
+        if self.ims_data is not None and not self.ims_data.has_ims:
+            self.ccs_ui.widget_child.canvas1.show_empty(
+                ax, 'CCS unavailable', 'This file contains no ion-mobility data.')
+            return
         ax.clear()
+        ax.set_axis_on()
+        ax.set_navigate(True)
         if self.ccs_np.size:
             ax.plot(self.ccs_np[:, 0], self.ccs_np[:, 1])
         gas = 'He' if self.ccs_gas_combo.currentData() == 'He' else 'N₂'

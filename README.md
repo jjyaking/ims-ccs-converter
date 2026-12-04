@@ -71,6 +71,8 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
    opens its picker immediately and makes it the button's default for later clicks.
    mzML input must contain `ion mobility drift time` in milliseconds.
    RAW loading uses function 1 and the supported layout described below.
+   RAW acquisitions without IMS sidecar files load in **MS-only mode**: the
+   mass spectrum remains available, while drift-time and CCS plots are unavailable.
    The main figure shows drift time versus intensity above the
    mass spectrum. The drift-time trace remains available without a CCS fit. Both are extracted using the selected mass window.
    Loading and extraction run in the background with an activity bar and
@@ -154,10 +156,34 @@ The physical meaning of `0xFF` is unverified; no intensity correction or point
 filtering is applied based on it. Stored intensities including flagged points
 must reproduce the DAT spectrum exactly for every scan. Other flag values
 remain unsupported and produce an error reporting the scan and flag value.
-Functions without compatible scan indices and valid drift-time metadata are
-not supported.
+IMS functions require compatible scan indices and valid drift-time metadata.
 No additional lock-mass correction is applied. CCS instrument parameters still
 need to be set using **Instrument settings**.
+
+### RAW files without IMS data
+
+Use **Load .raw** as usual. If the selected function has neither an `.ind` nor
+a `.cdt` file, the application reads its mass spectra directly from `.IDX` and
+`.DAT`, using `_HEADER.TXT` for mass calibration. This MS-only path supports the
+same 22-byte IDX records with flags `0x60` and 8-byte profile DAT points as the
+IMS reader; it does not add support for other RAW encodings. STS and drift-time
+metadata are not needed for MS-only loading.
+
+The mass range, m/z step, zoom and refresh controls remain available. The upper
+plot states that no IMS data were found. Charge and target-ion controls, CCS
+export and CCS pop-out are disabled until an IMS acquisition is loaded again.
+Neither a calibration table nor a charge is required to view mass spectra.
+
+For Python use, `IMSData.read()` selects this mode automatically and
+`IMSData.has_ims` reports whether drift times are available. `processed_data['ms']`
+contains the summed mass spectrum; `processed_data['ims']` is empty in MS-only
+mode. `read_raw_ms()` and `process_raw_ms()` are also available to explicitly
+read and process the stored mass spectra, including the drift-summed spectra of
+an IMS acquisition.
+
+A partial set of IMS sidecars or an IMS decoding error still raises an error;
+the automatic fallback does not conceal damaged or unsupported IMS data.
+The mzML reader is unchanged and still requires drift-time spectra.
 
 ## Linear calibration
 

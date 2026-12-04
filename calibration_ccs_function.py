@@ -76,6 +76,14 @@ class RawIMS:
     point_flags: np.ndarray = None
 
 
+@dataclass
+class RawMS:
+    """MS-only RAW profile scans in flat arrays with scan offsets."""
+    mz: np.ndarray
+    intensity: np.ndarray
+    offsets: np.ndarray
+
+
 def _raw_index(ind, cdt_size):
     """36-byte header + (3 lengths, bin RTs, bin counts, unknown zeros)."""
     if len(ind) < 36:
@@ -161,10 +169,12 @@ def _raw_calibrate(mass, header, function):
     return result
 
 
-def _raw_read_dat(files, stem, function, rt_s):
+def _raw_read_dat(files, stem, function, rt_s=None):
     idx_bytes = files[stem + '.idx'].read_bytes()
     # Deliberately support only the validated 22-byte IDX, flags 0x60 variant.
-    if len(idx_bytes) != 22 * rt_s.size:
+    if not idx_bytes or len(idx_bytes) % 22:
+        raise ValueError("IDX must contain complete 22-byte scan records")
+    if rt_s is not None and len(idx_bytes) != 22 * rt_s.size:
         raise ValueError("IDX must have one 22-byte record per IND scan")
     dtype = np.dtype(dict(names=['offset', 'word', 'rt_min'],
                           formats=['<u4', '<u4', '<f4'],
@@ -178,11 +188,32 @@ def _raw_read_dat(files, stem, function, rt_s):
         raise ValueError("IDX offsets do not describe contiguous 8-byte DAT points")
     if files[stem + '.dat'].stat().st_size != int(offsets[-1]) * 8:
         raise ValueError("DAT size does not agree with IDX")
-    if not np.allclose(idx['rt_min'].astype(float) * 60, rt_s, rtol=1e-6, atol=1e-5):
+    if rt_s is not None and not np.allclose(idx['rt_min'].astype(float) * 60, rt_s, rtol=1e-6, atol=1e-5):
         raise ValueError("IDX/IND retention time mismatch")
     mass, intensity = _raw_decode_dat8(np.fromfile(files[stem + '.dat'], dtype='<u8'))
     mass = _raw_calibrate(mass, files['_header.txt'].read_text(encoding='latin1'), function)
     return mass, intensity, offsets
+
+
+def read_raw_ms(raw_path, function=1, progress_callback=None):
+    """Read the supported 22-byte IDX / 8-byte profile DAT layout without IMS.
+
+    No IND, CDT, STS or drift-time metadata is needed. This is also available
+    explicitly for reading a drift-summed spectrum from an IMS acquisition.
+    """
+    if not Path(raw_path).is_dir():
+        raise ValueError('A Waters .raw acquisition must be a directory.')
+    files = {p.name.lower(): p for p in Path(raw_path).iterdir() if p.is_file()}
+    stem = f'_func{function:03}'
+    missing = {stem + '.idx', stem + '.dat', '_header.txt'} - files.keys()
+    if missing:
+        raise ValueError('RAW acquisition is missing required MS files: ' + ', '.join(sorted(missing)))
+    mz, intensity, offsets = _raw_read_dat(files, stem, function)
+    if not mz.size:
+        raise ValueError('No mass data were found in the RAW acquisition.')
+    if progress_callback is not None:
+        progress_callback(offsets.size - 1)
+    return RawMS(mz, intensity, offsets)
 
 
 def read_raw_ims(raw_path, function=1, progress_callback=None):
@@ -338,6 +369,42 @@ def read_mzml(ms_file, progress_callback=None):
     if not dt:
         raise ValueError('No spectra with ion mobility drift time were found in the mzML file.')
     return np.asarray(dt), mz_list, int_list
+
+def process_raw_ms(data, mz_range):
+    """Sum MS-only scans on a common axis, without inventing drift times.
+
+    Profile scans are interpolated, retaining isolated points. Only variable-size
+    spectra are iterated in Python; data and per-scan calculations use NumPy.
+    """
+    low, high, step = map(float, mz_range)
+    if not np.all(np.isfinite([low, high, step])) or not (0 <= low < high and step > 0):
+        raise ValueError('Use a nonnegative lower m/z, a larger upper m/z, and a positive mass step.')
+    if (high - low) / step > 2_000_000:
+        raise ValueError('Mass range is too large for the selected mass step.')
+    if (data.mz.ndim != 1 or data.mz.shape != data.intensity.shape
+            or not np.isfinite(data.mz).all() or not np.isfinite(data.intensity).all()
+            or np.any(data.mz < 0)):
+        raise ValueError('Mass/intensity arrays must match and be finite, with nonnegative m/z.')
+    axis = np.arange(low, high, step, dtype=float)
+    total = np.zeros_like(axis)
+    selected_points = 0
+    for start, end in zip(data.offsets[:-1], data.offsets[1:]):
+        mz, intensity = data.mz[start:end], data.intensity[start:end]
+        if not mz.size:
+            continue
+        selected = (mz >= low) & (mz <= high)
+        selected_points += np.count_nonzero(selected)
+        if mz.size == 1:
+            bins = np.clip(np.rint((mz[selected] - low) / step).astype(np.int64), 0, axis.size - 1)
+            total += np.bincount(bins, weights=intensity[selected], minlength=axis.size)
+        else:
+            if np.any(np.diff(mz) <= 0):
+                raise ValueError('Profile m/z values must be strictly increasing within each scan.')
+            total += np.interp(axis, mz, intensity, left=0, right=0)
+    if selected_points == 0:
+        raise ValueError('No mass data fall within the selected m/z range.')
+    return np.column_stack((axis, total))
+
 
 def process_mzml_imsms(
         dt_raw,
@@ -575,10 +642,12 @@ class IMSData:
     name : str
         File name extracted from the input path.
     raw_data
-        Tuple returned by read_mzml(), or flat RawIMS arrays for a RAW acquisition.
+        IMS tuple returned by read_mzml(), flat RawIMS arrays, or RawMS for MS-only input.
+    has_ims : bool
+        False for MS-only input; drift-time conversion is then unavailable.
     processed_data : dict or None
         Dictionary containing processed IMS and MS data (DataFrame).
-        The key: 'ims' and 'ms'. 
+        The keys are 'ims' and 'ms'; 'ims' is empty for MS-only input.
     converted_ims : ndarray or None
         Two-column array containing converted IMS coordinate and normalized
         intensity.
@@ -605,8 +674,15 @@ class IMSData:
     def read(self, progress_callback=None):
         suffix = Path(self.filename).suffix.lower()
         if suffix == '.raw':
-            data = read_raw_ims(self.filename, function=self.raw_function,
-                                progress_callback=progress_callback)
+            folder = Path(self.filename)
+            if not folder.is_dir():
+                raise ValueError('A Waters .raw acquisition must be a directory.')
+            names = {p.name.lower() for p in folder.iterdir() if p.is_file()}
+            stem = f'_func{self.raw_function:03}'
+            # Partial/corrupt IMS sidecars must not silently become MS-only input.
+            reader = read_raw_ims if {stem + '.ind', stem + '.cdt'} & names else read_raw_ms
+            data = reader(self.filename, function=self.raw_function,
+                          progress_callback=progress_callback)
         elif suffix == '.mzml':
             data = read_mzml(self.filename, progress_callback=progress_callback)
         else:
@@ -616,16 +692,23 @@ class IMSData:
         self.converted_ims = None
         self.mz_range = None
 
+    @property
+    def has_ims(self):
+        """Whether the loaded input contains drift-time spectra."""
+        return self.raw_data is not None and not isinstance(self.raw_data, RawMS)
+
     def file_mass_range(self, step=0.01, decimals=4):
         """Return min/max across all loaded mass arrays, including zero-signal points."""
         if self.raw_data is None:
             raise RuntimeError('Read the IMS data before selecting a mass range.')
         if not np.isfinite(step) or step <= 0:
             raise ValueError('Use a positive finite mass step.')
-        if isinstance(self.raw_data, RawIMS):
-            masses = self.raw_data.profile_mz
+        if isinstance(self.raw_data, (RawIMS, RawMS)):
+            masses = self.raw_data.profile_mz if self.has_ims else self.raw_data.mz
             if not masses.size:
                 raise ValueError('No mass data were found in the RAW acquisition.')
+            if not np.isfinite(masses).all() or np.any(masses < 0):
+                raise ValueError('Mass values must be nonnegative and finite.')
             minimum, maximum = masses.min(), masses.max()
         else:
             _, masses, intensities = self.raw_data
@@ -670,7 +753,11 @@ class IMSData:
         if self.raw_data is None:
             raise RuntimeError('Read the IMS data before processing.')
         self.converted_ims = None
-        if isinstance(self.raw_data, RawIMS):
+        if isinstance(self.raw_data, RawMS):
+            ms = process_raw_ms(self.raw_data, mass_range)
+            imsdf = pd.DataFrame(columns=['dt', 'intensity'], dtype=float)
+            msdf = pd.DataFrame(ms, columns=['mz', 'intensity'])
+        elif isinstance(self.raw_data, RawIMS):
             ims, ms = process_raw_ims(self.raw_data, mass_range)
             imsdf = pd.DataFrame(ims, columns=['dt', 'intensity'])
             msdf = pd.DataFrame(ms, columns=['mz', 'intensity'])
@@ -691,6 +778,8 @@ class IMSData:
             column 0 : converted IMS coordinate, typically CCS
             column 1 : normalized intensity
         """
+        if not self.has_ims:
+            raise RuntimeError('No ion-mobility data are available; DT-to-CCS conversion is unavailable.')
         if self.ccs_converter is None:
             raise RuntimeError("No CCS calibration function assigned.")
         if self.processed_data is None:
