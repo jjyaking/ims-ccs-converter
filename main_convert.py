@@ -315,8 +315,9 @@ class MyMainForm(QMainWindow, Ui_Form):
                 predicted = residual_power(params, td, omega, mz, z, cal.inst) + omega
                 label = 'CCS N₂ (Å²)'
             else:
-                g, t0 = params
-                predicted = tc_to_td(v_to_tc(ccs_to_v(omega, mz, z, 1, g, cal.inst), t0, cal.inst), mz, cal.inst)
+                g, t0, d = params
+                ax.set_title(f'Blend + radial: g={g:.4g}, t₀={t0:.4g} ms, d={d:.4g}', fontsize=8)
+                predicted = tc_to_td(v_to_tc(ccs_to_v(omega, mz, z, 1, g, cal.inst, d=d), t0, cal.inst), mz, cal.inst)
                 observed = td
                 label = 'Drift time (ms)'
             low, high = min(observed.min(), predicted.min()), max(observed.max(), predicted.max())

@@ -541,25 +541,30 @@ def v_blend(alpha, gamma,inst):
 def v_model(alpha, gamma, a, g,inst):
     return v_blend(a*alpha, g*gamma,inst)
 
-def ccs_to_v(ccs, mz, z, a,g,inst):
+def ccs_to_v(ccs, mz, z, a,g,inst, d=0.0):
     """
     Pls convert all parameters to SI units to construct a dimensionless model. 
     """
+    charge = np.asarray(z, dtype=float)
+    if np.any(~np.isfinite(charge)) or np.any(charge <= 0):
+        raise ValueError('Radial correction requires positive finite charge states.')
     mu = cal_mu_kg(mz*z, inst.m_n2)
     K = ccs_to_mob(ccs*1e-20,z,mu,inst)   # K in m^2/(V s), CCS in (\AA)^2
     alpha = mob_to_alpha(K, mz,inst)
     gamma = mob_to_gamma(K,inst)
 
-    return (v_model(alpha,gamma,a,g,inst))
+    # Charge-state convention: z is dimensionless, d is fitted in this convention.
+    # d=0 recovers the original Blend velocity exactly.
+    return np.exp(d / np.sqrt(charge)) * v_model(alpha,gamma,a,g,inst)
 
 def residual_blend(p, td, ccs, mz, z,inst):
     """
     Main fitting model using blend theory. 
     """
-    g,t0 = p
+    g,t0,d = p
     a=1    # we first fix a to 1 
 
-    v_calc=ccs_to_v(ccs,mz,z,a,g,inst)
+    v_calc=ccs_to_v(ccs,mz,z,a,g,inst,d=d)
     t_calc=inst.L_ims*1000/v_calc+t0
     t_exp = td_to_tc(td,mz,inst)   
     return t_calc - t_exp
@@ -887,16 +892,21 @@ class IMSCalibration:
         z = self.cal_data['z'].to_numpy()
 
         if method == 'blend':
+            if len(td) < 3 or np.unique(z).size < 2:
+                raise ValueError('Blend radial fitting requires at least three calibrants '
+                                 'covering at least two charge states.')
             mobility = ccs_to_mob(omega * 1e-20, z, cal_mu_kg(mz*z, self.inst.m_n2), self.inst)
             # Keep the alpha expansion in its real-valued gamma domain.
             upper_g = min(0.99, 0.999 / np.max(mob_to_gamma(mobility, self.inst)))
             if upper_g <= 0.05:
                 raise ValueError('Instrument settings/calibrants are outside the blend model domain.')
             result = least_squares(residual_blend,
-                                   x0=[min(0.5, (0.05 + upper_g)/2), 0.25],
+                                   x0=[min(0.5, (0.05 + upper_g)/2), 0.25, 0.0],
                                    args=(td, omega, mz, z,self.inst),
-                                   bounds=([0.05, 0.0],
-                                           [upper_g, 0.5]))
+                                   bounds=([0.05, 0.0, -20.0],
+                                           [upper_g, 0.8, 20.0]))
+            if np.linalg.matrix_rank(result.jac) < 3:
+                raise ValueError('Calibrants do not independently constrain g, t0 and d.')
         elif method == 'power':
             if np.any(td_to_tc(td, mz, self.inst) <= 0):
                 raise ValueError('Power-law fitting requires positive EDC-corrected drift times.')
@@ -977,11 +987,11 @@ class IMSCalibration:
         """
         
         mz,z=mass_info
-        g,t0=self.fit_results['blend'].x
+        g,t0,d=self.fit_results['blend'].x
         a=1   # we first fix a to 1
 
         omega_grid = np.linspace(100,5000,10000)   # define ccs (\\A)^2 range
-        v_grid = ccs_to_v(omega_grid,*mass_info,a,g,self.inst) 
+        v_grid = ccs_to_v(omega_grid,*mass_info,a,g,self.inst,d=d)
         td_grid=tc_to_td(v_to_tc(v_grid,t0,self.inst),mz,self.inst)
         valid = np.isfinite(td_grid) & (v_grid > 0)
         if np.count_nonzero(valid) < 2:

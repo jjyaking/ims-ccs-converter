@@ -399,18 +399,41 @@ $\Omega\rightarrow K\rightarrow(\alpha,\gamma)\rightarrow\bar v$.
 Wave voltage, speed, wavelength, gas pressure, temperature, and IMS length
 therefore enter the calibration explicitly.
 
-The scaled velocity model is $\bar v_{\mathrm{blend}}(a\alpha,g\gamma)$.
-**The current application fixes $a=1$ and fits only $g$ and the time offset
-$t_0$.** It minimizes corrected-time residuals using
+The scaled velocity model includes the radial charge correction described in
+Richardson et al. (2021), main text and Supporting Information Section S2:
+
+$$
+\bar v_{\mathrm{blend+radial}} =
+\exp\!\left(\frac{d}{\sqrt{z}}\right)
+\bar v_{\mathrm{blend}}(a\alpha,g\gamma).
+$$
+
+The code uses the positive, dimensionless charge state $z$ in this factor and
+fits $d$ in that convention. If the formula is expressed using charge in
+coulombs, $q=ze$, its coefficient must be rescaled:
+$d_{\mathrm{code}}=d_{\mathrm{SI}}/\sqrt{e}$.
+The factor multiplies **velocity**, not drift time or CCS directly.
+
+**The application fixes $a=1$ and fits $g$, $t_0$, and $d$** (stored in that
+order in `fit_results['blend'].x`). It minimizes corrected-time residuals using
 
 $$
 t_{c,\mathrm{model}} = \frac{1000L_{\mathrm{IMS}}}
-{\bar v_{\mathrm{blend}}(\alpha,g\gamma)} + t_0,
+{\exp(d/\sqrt{z})\bar v_{\mathrm{blend}}(\alpha,g\gamma)} + t_0.
 $$
 
-where $L_{\mathrm{IMS}}$ is in meters, velocity is in m/s, and $t_0$ is in ms.
-The scale factor $a$ is not fitted, and no extra charge-dependent exponential
-correction is applied in this implementation.
+Here $L_{\mathrm{IMS}}$ is in meters, velocity is in m/s, and $t_0$ is in ms.
+Setting $d=0$ recovers the uncorrected velocity model. The fit starts at $d=0$
+and allows both signs, bounded to $[-20,20]$ as an implementation safeguard
+against extreme exponential scaling; this is not a literature-derived physical
+bound. The time offset is constrained to $0 \le t_0 \le 0.8$ ms. This is a
+chosen fitting bound, not a one-standard-deviation interval; the cited SYNAPT G2
+study gives an expected offset of approximately 0.6 ms without specifying a
+standard deviation for that expectation. The bounds on $g$ are unchanged. At least three
+calibrants spanning two or more charge states are required; a rank-deficient
+fit is rejected. Meeting these checks does not establish calibration accuracy.
+The calibration plot displays all three fitted parameters. Refit existing
+calibrations after updating; previous two-parameter Blend results are not reused.
 
 For a target m/z and charge, the application evaluates the model over a CCS
 grid, adds the EDC contribution back to obtain predicted measured times, and
