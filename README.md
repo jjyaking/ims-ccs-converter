@@ -78,6 +78,15 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
    Loading and extraction run in the background with an activity bar and
    scanned-spectrum count. The plot/parameter width ratio is 2:1.
    Range, ion, charge and method changes update the plots.
+   **Save mass** saves both displayed spectra for the current m/z extraction
+   window in one operation: `<name>_ms.dat` (`mz`, `intensity`) and
+   `<name>_dt.dat` (`drift_time_ms`, `intensity`). Both files are tab-separated
+   with commented headers; intensities are saved as plotted, without additional
+   normalization. Choose a name and location once; `.txt` is also supported for
+   both files. The default location is beside the input file or RAW folder.
+   Existing output files require overwrite confirmation. No charge or CCS
+   calibration is required. MS-only data save only `_ms`, with no `_dt` file.
+   The button is disabled when no mass data are available.
 6. The resizable pop-out opens after conversion, shows **CCS only**, and
    follows changes in the main window. **Save CCS** exports CCS in **Å²** and normalized intensity.
 

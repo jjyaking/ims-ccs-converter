@@ -152,7 +152,7 @@ class Ui_Form:
     def sync_load_font(self, font=None):
         """Specify the rendering font in QSS, not only QWidget's font property."""
         font = QtGui.QFont(self.save_ccs_button.font() if font is None else font)
-        for control in (self.loadtof_buttom, self.save_ccs_button, self.popout_button, self.load_menu,
+        for control in (self.loadtof_buttom, self.save_ms_button, self.save_ccs_button, self.popout_button, self.load_menu,
                         self.load_raw_action, self.load_mzml_action):
             control.setFont(font)
         size = (f'{font.pointSizeF():g}pt' if font.pointSizeF() > 0
@@ -163,7 +163,7 @@ class Ui_Form:
         font_rule = (f'QPushButton, QToolButton {{ font-family: "{family}"; '
                      f'font-size: {size}; font-weight: {font.weight()}; }}')
         style = self._top_button_style + font_rule
-        for button in (self.loadtof_buttom, self.save_ccs_button, self.popout_button):
+        for button in (self.loadtof_buttom, self.save_ms_button, self.save_ccs_button, self.popout_button):
             if button.styleSheet() != style:
                 button.setStyleSheet(style)
 

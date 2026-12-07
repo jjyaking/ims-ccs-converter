@@ -65,6 +65,7 @@ class MyMainForm(QMainWindow, Ui_Form):
         self.calibration = None
         self.ccs_np = np.empty((0, 2))
         self.mass_np = np.empty((0, 2))
+        self.dt_np = np.empty((0, 2))
         self.ccs_dialog = None
         self.loader = None
         self._updating_plots = False
@@ -88,6 +89,7 @@ class MyMainForm(QMainWindow, Ui_Form):
         self.remove_row_button.clicked.connect(self.remove_selected_rows)
         self.ass_fit_buttom.clicked.connect(self.fit_new_mass)
         self.update_buttom.clicked.connect(self.update_tof_plot)
+        self.save_ms_button.clicked.connect(self.save_mass_spectrum)
         self.save_ccs_button.clicked.connect(self.save_mass)
         self.popout_button.clicked.connect(self.fig_pop_plot)
         self.auto_popout_checkbox.toggled.connect(self.auto_popout_changed)
@@ -428,13 +430,15 @@ class MyMainForm(QMainWindow, Ui_Form):
         canvas.ax.set_navigate(True)
         canvas.ax_ms.set_navigate(True)
         self.mass_np = np.empty((0, 2))
+        self.dt_np = np.empty((0, 2))
         try:
             low, high = self.mass_min_input.value(), self.mass_max_input.value()
             if not processed:
                 self.ims_data.process((low, high, self.mass_step_input.value()))
             if self.ims_data.has_ims:
                 ims = self.ims_data.processed_data['ims']
-                canvas.ax.plot(ims['dt'], ims['intensity'])
+                self.dt_np = ims[['dt', 'intensity']].to_numpy()
+                canvas.ax.plot(self.dt_np[:, 0], self.dt_np[:, 1])
                 canvas.ax.set_title(f'Drift-time distribution · m/z {low:g}–{high:g}')
             else:
                 canvas.show_empty(canvas.ax, 'MS-only data',
@@ -473,6 +477,7 @@ class MyMainForm(QMainWindow, Ui_Form):
             self.clear_ccs_plot(str(error))
             self.statusBar().showMessage(str(error))
         finally:
+            self.save_ms_button.setEnabled(bool(self.mass_np.size))
             canvas.ax.set_xlabel('Drift time (ms)')
             canvas.ax.set_ylabel('Intensity (a.u.)')
             canvas.ax_ms.set_xlabel('m/z')
@@ -545,6 +550,55 @@ class MyMainForm(QMainWindow, Ui_Form):
                 frame.to_csv(filename, index=False, sep='\t' if filename.lower().endswith('.tsv') else ',')
         except (ValueError, OSError) as error:
             self.report_error(error)
+
+    def save_mass_spectrum(self):
+        """Save matching mass and drift-time traces from the plotted extraction."""
+        if self._mass_view_timer.isActive():
+            self.apply_mass_view_range()
+        if not self.mass_np.size:
+            return
+        spectrum = self.mass_np.copy()
+        drift_time = self.dt_np.copy()
+        default = Path(self.fname).with_name(Path(self.fname).stem + '_ms.dat')
+        filename, selected_filter = QFileDialog.getSaveFileName(
+            self, 'Save mass and drift-time spectra', str(default),
+            'Data (*.dat);;Text (*.txt)',
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not filename:
+            return
+        path = Path(filename)
+        if path.suffix.lower() not in ('.dat', '.txt'):
+            path = Path(str(path) + ('.txt' if selected_filter == 'Text (*.txt)' else '.dat'))
+        stem = path.stem
+        if stem.lower().endswith(('_ms', '_dt')):
+            stem = stem[:-3]
+        ms_path = path.with_name(stem + '_ms' + path.suffix)
+        dt_path = path.with_name(stem + '_dt' + path.suffix)
+        exports = [(ms_path, spectrum, 'mz intensity')]
+        if drift_time.size:
+            exports.append((dt_path, drift_time, 'drift_time_ms intensity'))
+        existing = [str(target) for target, _, _ in exports if target.exists()]
+        if existing:
+            answer = QMessageBox.question(
+                self, 'Replace existing spectra?',
+                'Replace these existing files?\n\n' + '\n'.join(existing),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        saved = []
+        try:
+            for target, data, header in exports:
+                np.savetxt(target, data, delimiter='\t', header=header)
+                saved.append(target.name)
+        except OSError as error:
+            detail = f' Already saved: {", ".join(saved)}.' if saved else ''
+            self.report_error(f'Could not save {target.name}: {error}.{detail}')
+            return
+        message = f'Saved: {", ".join(saved)} — {ms_path.parent}'
+        if not drift_time.size:
+            message += ' (no drift-time data available; mass spectrum only)'
+        self.statusBar().showMessage(message)
 
     def save_mass(self):
         if not self.ccs_np.size:
