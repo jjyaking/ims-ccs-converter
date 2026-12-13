@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+from matplotlib.patches import Rectangle
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSignalBlocker
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QFileDialog, QDialog,
                              QTableWidgetItem, QMessageBox, QProgressDialog)
@@ -69,6 +70,9 @@ class MyMainForm(QMainWindow, Ui_Form):
         self.ccs_dialog = None
         self.loader = None
         self._updating_plots = False
+        self._dt_range = None
+        self._dt_preview = None
+        self._before_dt = None
         self._mass_view_dragging = False
         self._mass_view_timer = QTimer(self)
         self._mass_view_timer.setSingleShot(True)
@@ -84,7 +88,7 @@ class MyMainForm(QMainWindow, Ui_Form):
         self.load_mzml_action.triggered.connect(self.load_tofms)
         self.load_calib_buttom.clicked.connect(self.load_calibration)
         self.save_calibration_button.clicked.connect(self.save_mass_list)
-        self.ass_clear_table_buttom.clicked.connect(self.clear_table)
+        self.toggle_use_button.clicked.connect(self.toggle_calibration_use)
         self.ass_add_table_buttom.clicked.connect(self.add_one_row)
         self.remove_row_button.clicked.connect(self.remove_selected_rows)
         self.ass_fit_buttom.clicked.connect(self.fit_new_mass)
@@ -104,17 +108,82 @@ class MyMainForm(QMainWindow, Ui_Form):
         self.charge_input.lineEdit().textEdited.connect(self.charge_text_edited)
         canvas = self.widget_2figs.canvas1
         canvas.ax_ms.callbacks.connect('xlim_changed', self.mass_view_changed)
-        canvas.mpl_connect('button_press_event', self.mass_view_press)
-        canvas.mpl_connect('button_release_event', self.mass_view_release)
+        canvas.mpl_connect('button_press_event', self.spectrum_press)
+        canvas.mpl_connect('button_release_event', self.spectrum_release)
+        canvas.mpl_connect('motion_notify_event', self.dt_view_motion)
+        nav = self.widget_2figs.nav
+        nav.addSeparator()
+        self.reset_dt_action = nav.addAction('Reset DT')
+        self.reset_dt_action.setToolTip('Clear the drift-time selection and restore the previous m/z window')
+        self.reset_dt_action.setEnabled(False)
+        self.reset_dt_action.triggered.connect(self.reset_dt_selection)
 
-    def mass_view_press(self, event):
-        if event.inaxes is self.widget_2figs.canvas1.ax_ms and self.widget_2figs.nav.mode:
-            self._mass_view_dragging = True
+    def spectrum_press(self, event):
+        canvas = self.widget_2figs.canvas1
+        if self.widget_2figs.nav.mode:
+            self._mass_view_dragging = event.inaxes is canvas.ax_ms
+        elif (event.button == 1 and event.inaxes is canvas.ax and self.dt_np.size
+              and self.loader is None and not self._updating_plots):
+            self._dt_preview = Rectangle((event.xdata, 0), 0, 1, transform=canvas.ax.get_xaxis_transform(),
+                                         color='tab:orange', alpha=0.25)
+            canvas.ax.add_artist(self._dt_preview)
 
-    def mass_view_release(self, event):
+    def dt_view_motion(self, event):
+        canvas = self.widget_2figs.canvas1
+        if self._dt_preview is not None and event.inaxes is canvas.ax:
+            self._dt_preview.set_width(event.xdata - self._dt_preview.get_x())
+            canvas.draw_idle()
+
+    def spectrum_release(self, event):
         if self._mass_view_dragging:
             self._mass_view_dragging = False
             self.mass_view_changed(self.widget_2figs.canvas1.ax_ms)
+        if self._dt_preview is not None:
+            canvas = self.widget_2figs.canvas1
+            start = self._dt_preview.get_x()
+            self._dt_preview.remove()
+            self._dt_preview = None
+            canvas.draw_idle()
+            if event.inaxes is canvas.ax and event.button == 1 and not self.widget_2figs.nav.mode:
+                # Treat a few pixels of mouse movement as a single click.
+                x_press = canvas.ax.transData.transform((start, 0))[0]
+                self.select_dt(start, start if abs(event.x - x_press) < 3 else event.xdata)
+
+    def select_dt(self, start, stop):
+        """Select a single bin on click or the bins inside a dragged interval."""
+        if not self.dt_np.size or self.loader is not None or self._updating_plots:
+            return
+        times = self.dt_np[:, 0]
+        low, high = sorted((start, stop))
+        selected = times[(times >= low) & (times <= high)]
+        if start == stop:
+            nearest = times[np.argmin(np.abs(times - start))]
+            dt_range = (nearest, nearest)
+        elif selected.size:
+            dt_range = (selected[0], selected[-1])
+        else:
+            self.statusBar().showMessage('No time bins in the selection. Click to select the nearest bin.')
+            return
+        try:
+            window = self.ims_data.mass_window_for_dt(dt_range, self.mass_step_input.value())
+        except (ValueError, RuntimeError) as error:
+            self.statusBar().showMessage(str(error))
+            return
+        if self._dt_range is None:
+            self._before_dt = (self.mass_min_input.value(), self.mass_max_input.value(),
+                               self.target_mz_input.value())
+        self._dt_range = dt_range
+        self.reset_dt_action.setEnabled(True)
+        self.set_mass_window(*window)
+        self.update_tof_plot()
+
+    def reset_dt_selection(self):
+        if self._dt_range is None:
+            return
+        self.set_mass_window(*self._before_dt)
+        self._dt_range = self._before_dt = None
+        self.reset_dt_action.setEnabled(False)
+        self.update_tof_plot()
 
     def mass_view_changed(self, axes):
         if self._updating_plots or self.ims_data is None or self.loader is not None:
@@ -134,11 +203,14 @@ class MyMainForm(QMainWindow, Ui_Form):
         high = round(min(self.mass_max_input.maximum(), high), self.mass_max_input.decimals())
         if low >= high or (low == self.mass_min_input.value() and high == self.mass_max_input.value()):
             return
+        self.set_mass_window(low, high, (low + high) / 2)
+        self.update_tof_plot()
+
+    def set_mass_window(self, low, high, target):
         with QSignalBlocker(self.mass_min_input), QSignalBlocker(self.mass_max_input), QSignalBlocker(self.target_mz_input):
             self.mass_min_input.setValue(low)
             self.mass_max_input.setValue(high)
-            self.target_mz_input.setValue((low + high) / 2)
-        self.update_tof_plot()
+            self.target_mz_input.setValue(target)
 
     def mass_range_changed(self, *_):
         low, high = self.mass_min_input.value(), self.mass_max_input.value()
@@ -229,6 +301,8 @@ class MyMainForm(QMainWindow, Ui_Form):
         return frame
 
     def invalidate_calibration(self, *_):
+        self.toggle_use_button.setEnabled(self.mass_list_tableWidget.rowCount() > 0)
+        self.toggle_use_button.setText('Deselect all' if self.all_calibrants_checked() else 'Select all')
         self.calibration = None
         self.clear_ccs_plot('Calibration changed. Click Fit calibration.')
         canvas = self.widget_figs_fit.canvas1
@@ -237,8 +311,18 @@ class MyMainForm(QMainWindow, Ui_Form):
                    else 'Load a calibration table to get started.')
         canvas.show_empty(canvas.ax, 'Calibration fit', message)
 
-    def clear_table(self):
-        self.mass_list_tableWidget.setRowCount(0)
+    def all_calibrants_checked(self):
+        table = self.mass_list_tableWidget
+        return table.rowCount() > 0 and all(
+            table.item(row, 0).checkState() == Qt.CheckState.Checked
+            for row in range(table.rowCount()))
+
+    def toggle_calibration_use(self):
+        table = self.mass_list_tableWidget
+        state = Qt.CheckState.Unchecked if self.all_calibrants_checked() else Qt.CheckState.Checked
+        with QSignalBlocker(table):
+            for row in range(table.rowCount()):
+                table.item(row, 0).setCheckState(state)
         self.invalidate_calibration()
 
     def add_one_row(self):
@@ -383,10 +467,11 @@ class MyMainForm(QMainWindow, Ui_Form):
     def ims_loaded(self, data):
         self.loading_dialog.setLabelText('Updating plots…')
         low, high, _ = data.mz_range
-        with QSignalBlocker(self.mass_min_input), QSignalBlocker(self.mass_max_input), QSignalBlocker(self.target_mz_input):
-            self.mass_min_input.setValue(low)
-            self.mass_max_input.setValue(high)
-            self.target_mz_input.setValue((low + high) / 2)
+        self.set_mass_window(low, high, (low + high) / 2)
+        self._dt_range = self._before_dt = None
+        self.reset_dt_action.setEnabled(False)
+        self.reset_dt_action.setVisible(data.has_ims)
+        self.widget_2figs.nav.update()
         self.ims_data = data
         for widget in (self.target_mz_input, self.charge_input, self.auto_popout_checkbox):
             widget.setEnabled(data.has_ims)
@@ -423,6 +508,7 @@ class MyMainForm(QMainWindow, Ui_Form):
             return
         canvas = self.widget_2figs.canvas1
         self._updating_plots = True
+        self._dt_preview = None
         canvas.ax.clear()
         canvas.ax_ms.clear()
         canvas.ax.set_axis_on()
@@ -434,12 +520,21 @@ class MyMainForm(QMainWindow, Ui_Form):
         try:
             low, high = self.mass_min_input.value(), self.mass_max_input.value()
             if not processed:
-                self.ims_data.process((low, high, self.mass_step_input.value()))
+                self.ims_data.process((low, high, self.mass_step_input.value()), dt_range=self._dt_range)
             if self.ims_data.has_ims:
                 ims = self.ims_data.processed_data['ims']
                 self.dt_np = ims[['dt', 'intensity']].to_numpy()
                 canvas.ax.plot(self.dt_np[:, 0], self.dt_np[:, 1])
                 canvas.ax.set_title(f'Drift-time distribution · m/z {low:g}–{high:g}')
+                if self._dt_range is not None:
+                    start, stop = self._dt_range
+                    if start == stop:
+                        canvas.ax.axvspan(start, stop, color='tab:orange', linewidth=2)
+                        label = f'{start:.4f}'
+                    else:
+                        canvas.ax.axvspan(start, stop, color='tab:orange', alpha=0.25)
+                        label = f'{start:.4f}–{stop:.4f}'
+                    canvas.ax_ms.set_title(f'Mass spectrum · DT {label} ms')
             else:
                 canvas.show_empty(canvas.ax, 'MS-only data',
                                   'No ion-mobility data found. The mass spectrum is shown below.')
@@ -478,7 +573,8 @@ class MyMainForm(QMainWindow, Ui_Form):
             self.statusBar().showMessage(str(error))
         finally:
             self.save_ms_button.setEnabled(bool(self.mass_np.size))
-            canvas.ax.set_xlabel('Drift time (ms)')
+            if self.ims_data.has_ims:
+                canvas.ax.set_xlabel('Drift time (ms) · Click or drag to select')
             canvas.ax.set_ylabel('Intensity (a.u.)')
             canvas.ax_ms.set_xlabel('m/z')
             canvas.ax_ms.set_ylabel('Intensity (a.u.)')

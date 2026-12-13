@@ -292,7 +292,18 @@ def read_raw_ims(raw_path, function=1, progress_callback=None):
                   point_flags=point_flags)
 
 
-def process_raw_ims(data, mz_range):
+def _profile_axis(low, high, step, origin):
+    """Keep a DT-selected peak on the same mass grid when cropping the view."""
+    if origin is None or low == origin:
+        return np.arange(low, high, step)
+    first = np.ceil((low - origin) / step)
+    stop = np.ceil((high - origin) / step)
+    if stop <= first:
+        return np.array([low], dtype=float)
+    return origin + np.arange(first, stop) * step
+
+
+def process_raw_ims(data, mz_range, dt_range=None, *, grid_origin=None):
     """Return two numeric arrays: IMS [dt_ms, mean I], MS [m/z, summed I].
 
     A mask + cumulative sum computes every bin's signal in one batch, correctly
@@ -308,14 +319,37 @@ def process_raw_ims(data, mz_range):
     signal = np.diff(prefix[data.offsets])
     times, groups, repeats = np.unique(data.dt_ms.ravel(), return_inverse=True, return_counts=True)
     ims = np.column_stack((times, np.bincount(groups, weights=signal) / repeats))
-    axis = np.arange(low, high, step)
+    axis = _profile_axis(low, high, step, grid_origin)
     total = np.zeros_like(axis)
+    # Each scan's DT bins are ordered and contiguous in the CDT arrays.
+    if dt_range is not None:
+        start, stop = dt_range
+        starts = np.sum(data.dt_ms < start, axis=1)
+        stops = np.sum(data.dt_ms <= stop, axis=1)
+        scan_idx = np.arange(data.rt_s.size) * data.dt_ms.shape[1]
+        first = data.offsets[scan_idx + starts]
+        last = data.offsets[scan_idx + stops]
     # DAT includes zero flanks; sparse CDT points must not be interpolated over gaps.
     for j in range(data.rt_s.size):
         lo, hi = data.profile_offsets[j:j + 2]
-        if hi - lo >= 2:
-            total += np.interp(axis, data.profile_mz[lo:hi], data.profile_intensity[lo:hi],
-                               left=0, right=0)
+        mz = data.profile_mz[lo:hi]
+        intensity = data.profile_intensity[lo:hi]
+        if dt_range is not None:
+            if first[j] == last[j]:
+                continue
+            # The RAW reader maps each CDT point to an exact DAT mass. Rebuild
+            # the profile on that grid, leaving all unselected points at zero.
+            points = slice(first[j], last[j])
+            indices = np.searchsorted(mz, data.mz[points])
+            intensity = np.bincount(indices, weights=data.intensity[points], minlength=mz.size)
+            # Limit interpolation to the signal and its adjacent zero flanks.
+            left = max(0, indices.min() - 1)
+            right = min(mz.size - 1, indices.max() + 1)
+            start = np.searchsorted(axis, mz[left])
+            stop = np.searchsorted(axis, mz[right], side='right')
+            total[start:stop] += np.interp(axis[start:stop], mz, intensity)
+        elif mz.size >= 2:
+            total += np.interp(axis, mz, intensity, left=0, right=0)
     return ims, np.column_stack((axis, total))
 
 
@@ -410,7 +444,10 @@ def process_mzml_imsms(
         dt_raw,
         mz_raw,
         int_raw,
-        mz_range=None
+        mz_range=None,
+        dt_range=None,
+        *,
+        grid_origin=None
         ):
 
     if not len(dt_raw) or not (len(dt_raw) == len(mz_raw) == len(int_raw)):
@@ -429,13 +466,13 @@ def process_mzml_imsms(
     if (mz_max - mz_min) / dmz > 2_000_000:
         raise ValueError('Mass range is too large for the selected mass step.')
     # common profile mass axis
-    mz_axis = np.arange(mz_min, mz_max, dmz)
+    mz_axis = _profile_axis(mz_min, mz_max, dmz, grid_origin)
 
     ims_intensity = []
     ms_intensity = np.zeros_like(mz_axis)
 
     selected_points = 0
-    for mz, intensity in zip(mz_raw, int_raw):
+    for dt, mz, intensity in zip(dt_raw, mz_raw, int_raw):
         mz, intensity = np.asarray(mz), np.asarray(intensity)
         if mz.ndim != 1 or mz.shape != intensity.shape:
             raise ValueError('Each spectrum needs matching one-dimensional mass and intensity arrays.')
@@ -452,6 +489,14 @@ def process_mzml_imsms(
 
         # IMS
         ims_intensity.append(int_sel.sum())
+
+        # Keep all times in the upper trace, but sum only selected spectra below.
+        if dt_range is not None:
+            if not dt_range[0] <= dt <= dt_range[1]:
+                continue
+            # Include flanking profile points for interpolation at window edges.
+            if mz.size >= 2:
+                mz_sel, int_sel = mz, intensity
 
         # MS: resample this profile spectrum to common axis
         if len(mz_sel) >= 2:
@@ -669,6 +714,7 @@ class IMSData:
         self.name=Path(self.filename).name
 
         self.raw_data = None
+        self._mass_bounds = None
         self.processed_data = None
         self.converted_ims = None
 
@@ -693,6 +739,7 @@ class IMSData:
         else:
             raise ValueError('Select an .mzML file or a Waters .raw directory.')
         self.raw_data = data
+        self._mass_bounds = None
         self.processed_data = None
         self.converted_ims = None
         self.mz_range = None
@@ -708,6 +755,19 @@ class IMSData:
             raise RuntimeError('Read the IMS data before selecting a mass range.')
         if not np.isfinite(step) or step <= 0:
             raise ValueError('Use a positive finite mass step.')
+        if self._mass_bounds is None:
+            self._mass_bounds = self._scan_mass_bounds()
+        minimum, maximum = self._mass_bounds
+        precision = 10**decimals
+        low = np.floor(minimum * precision) / precision
+        high = np.ceil(maximum * precision) / precision
+        if low == high:
+            padding = max(step, 1 / precision)
+            low = max(0, np.floor((low - padding) * precision) / precision)
+            high = np.ceil((high + padding) * precision) / precision
+        return float(low), float(high), step
+
+    def _scan_mass_bounds(self):
         if isinstance(self.raw_data, (RawIMS, RawMS)):
             masses = self.raw_data.profile_mz if self.has_ims else self.raw_data.mz
             if not masses.size:
@@ -732,16 +792,20 @@ class IMSData:
                 maximum = max(maximum, mz.max())
         if not np.isfinite(minimum):
             raise ValueError('No mass data were found in the input file.')
-        precision = 10**decimals
-        low = np.floor(minimum * precision) / precision
-        high = np.ceil(maximum * precision) / precision
-        if low == high:
-            padding = max(step, 1 / precision)
-            low = max(0, np.floor((low - padding) * precision) / precision)
-            high = np.ceil((high + padding) * precision) / precision
-        return float(low), float(high), step
+        return minimum, maximum
 
-    def process(self,mass_range):
+    def mass_window_for_dt(self, dt_range, step):
+        """Find the strongest DT-selected peak across the file, independent of zoom."""
+        low, high, _ = self.file_mass_range(step)
+        _, ms = self._extract((low, high, step), dt_range)
+        intensity = ms['intensity'].to_numpy()
+        if not intensity.size or intensity.max() <= 0:
+            raise ValueError('No mass signal in the selected drift-time interval.')
+        peak = float(ms['mz'].iat[intensity.argmax()])
+        radius = (high - low) / 10
+        return max(low, peak - radius), min(high, peak + radius), peak
+
+    def process(self, mass_range, dt_range=None):
         """
         Extract IMS and MS data within a selected mass range.
 
@@ -749,28 +813,42 @@ class IMSData:
         ----------
         mass_range
             Mass-to-charge range used for extracting the IMS and MS signals.
+        dt_range
+            Optional inclusive drift-time limits in ms for the mass spectrum.
+            The drift trace retains all times for the requested mass window.
 
         Notes
         -----
         The processed IMS and MS data are stored in self.processed_data
         as a dictionary with keys 'ims' and 'ms'.
         """
+        imsdf, msdf = self._extract(mass_range, dt_range)
+        self.converted_ims = None
+        self.mz_range = mass_range
+        self.processed_data = {'ims': imsdf, 'ms': msdf}
+
+    def _extract(self, mass_range, dt_range):
         if self.raw_data is None:
             raise RuntimeError('Read the IMS data before processing.')
-        self.converted_ims = None
+        origin = None
+        if dt_range is not None:
+            if not self.has_ims:
+                raise ValueError('This file contains no drift times.')
+            if not np.isfinite(dt_range).all() or dt_range[0] > dt_range[1]:
+                raise ValueError('Invalid drift-time interval.')
+            origin = self.file_mass_range(mass_range[2])[0]
         if isinstance(self.raw_data, RawMS):
             ms = process_raw_ms(self.raw_data, mass_range)
             imsdf = pd.DataFrame(columns=['dt', 'intensity'], dtype=float)
             msdf = pd.DataFrame(ms, columns=['mz', 'intensity'])
         elif isinstance(self.raw_data, RawIMS):
-            ims, ms = process_raw_ims(self.raw_data, mass_range)
+            ims, ms = process_raw_ims(self.raw_data, mass_range, dt_range, grid_origin=origin)
             imsdf = pd.DataFrame(ims, columns=['dt', 'intensity'])
             msdf = pd.DataFrame(ms, columns=['mz', 'intensity'])
         else:
-            imsdf, msdf = process_mzml_imsms(*self.raw_data, mz_range=mass_range)
-        self.mz_range = mass_range
-        self.processed_data={'ims':imsdf,
-                           'ms':msdf}
+            imsdf, msdf = process_mzml_imsms(*self.raw_data, mz_range=mass_range,
+                                             dt_range=dt_range, grid_origin=origin)
+        return imsdf, msdf
 
     def convert_ims(self):
         """

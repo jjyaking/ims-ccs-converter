@@ -51,6 +51,11 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
    the units specified above. You may edit the data rows, reorder columns, and
    keep extra metadata columns.
 
+   **Select all** checks every **Use** box. When all are checked, the button
+   changes to **Deselect all**, which unchecks them without deleting any rows.
+   **Add row** inserts a checked row. **Remove row** deletes rows containing
+   highlighted cells. Click **Fit calibration** to apply your changes.
+
 2. Open **Instrument settings** and enter the acquisition values from the
    instrument's `.extern` file. Initial values are illustrative defaults,
    not values read from your data file.
@@ -78,6 +83,18 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
    Loading and extraction run in the background with an activity bar and
    scanned-spectrum count. The plot/parameter width ratio is 2:1.
    Range, ion, charge and method changes update the plots.
+
+   **Select drift time** by dragging across the upper plot with the left mouse
+   button, or click to select the nearest time bin. Turn off toolbar pan and
+   zoom first. The orange highlight marks the selected times. The lower plot
+   sums only those spectra and centers on their strongest peak across the
+   entire file. Each side spans 10% of the file's full m/z range, clipped at
+   the file limits. **Ion m/z** follows the peak, even near an edge.
+   You can still zoom the mass plot to refine the extraction. The upper plot
+   and CCS conversion keep the full drift-time trace for the displayed m/z
+   window. **Reset DT** clears the selection and restores the m/z window and
+   Ion m/z from before the first selection.
+
    **Save mass** saves both displayed spectra for the current m/z extraction
    window in one operation: `<name>_ms.dat` (`mz`, `intensity`) and
    `<name>_dt.dat` (`drift_time_ms`, `intensity`). Both files are tab-separated
@@ -86,7 +103,9 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
    both files. The default location is beside the input file or RAW folder.
    Existing output files require overwrite confirmation. No charge or CCS
    calibration is required. MS-only data save only `_ms`, with no `_dt` file.
-   The button is disabled when no mass data are available.
+   With a DT selection, `_ms` contains only the selected times and `_dt`
+   retains the full trace shown above. The button is disabled when no mass
+   data are available.
 6. The resizable pop-out opens after conversion, shows **CCS only**, and
    follows changes in the main window. **Save CCS** exports CCS in **Å²** and normalized intensity.
 
