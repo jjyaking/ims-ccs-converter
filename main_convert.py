@@ -17,15 +17,13 @@ if __package__:
     from .Ui_child_fig import Ui_child1
     from .calibration_ccs_function import (
         IMSData, IMSCalibration, CALIBRATION_COLUMNS, default_instrument,
-        read_calibration, validate_calibration, residual_power, ccs_to_v,
-        v_to_tc, tc_to_td, td_to_tc, ccs_n2_he)
+        read_calibration, validate_calibration, td_to_tc, ccs_n2_he)
 else:
     from convert_gui import Ui_Form, Ui_InstrumentDialog
     from Ui_child_fig import Ui_child1
     from calibration_ccs_function import (
         IMSData, IMSCalibration, CALIBRATION_COLUMNS, default_instrument,
-        read_calibration, validate_calibration, residual_power, ccs_to_v,
-        v_to_tc, tc_to_td, td_to_tc, ccs_n2_he)
+        read_calibration, validate_calibration, td_to_tc, ccs_n2_he)
 
 
 class IMSLoader(QThread):
@@ -374,37 +372,36 @@ class MyMainForm(QMainWindow, Ui_Form):
     def plot_calibration(self):
         cal = self.calibration
         frame = cal.cal_data
-        td, mz, z = (frame[key].to_numpy() for key in ('dt', 'm/z', 'z'))
-        omega = frame['ccs N2'].to_numpy() * 100
-        params = cal.fit_results[cal.method].x
+        result = cal.fit_results[cal.method]
+        params = result.x
+        observed, predicted = result.observed, result.predicted
+        method_name = self.method_combo.currentText()
         ax = self.widget_figs_fit.canvas1.ax
         ax.clear()
         ax.set_axis_on()
         ax.set_navigate(True)
         if cal.method == 'linear':
-            corrected = td_to_tc(td, mz, cal.inst)
-            helium = cal.linear_reference_ccs()
+            corrected = td_to_tc(frame['dt'].to_numpy(), frame['m/z'].to_numpy(), cal.inst)
             x = np.linspace(corrected.min(), corrected.max(), 200)
             slope, intercept = params
-            ax.plot(corrected, helium, 'o', label='Calibrants')
-            point_x, point_y = corrected, helium
+            ax.plot(corrected, observed, 'o', label='Calibrants')
+            point_x, point_y = corrected, observed
             ax.plot(x, slope*x + intercept, '-', label='Linear fit')
-            r_squared = cal.fit_results['linear'].r_squared
-            ax.set_title(f'CCS = {slope:.4g} × dt′ {intercept:+.4g}\nR² = {r_squared:.4f}', fontsize=8)
+            title = f'{method_name}   CCS = {slope:.4g} × dt′ {intercept:+.4g}'
             ax.set_xlabel('EDC-corrected drift time (ms)', fontsize=8)
             gas = 'He' if cal.ccs_gas == 'He' else 'N₂'
             ax.set_ylabel(f'CCS {gas} (Å²)', fontsize=8)
         else:
             if cal.method == 'power':
-                ax.set_title(f'Power law: a={params[0]:.5g}, b={params[1]:.5g}', fontsize=8)
-                observed = omega
-                predicted = residual_power(params, td, omega, mz, z, cal.inst) + omega
+                title = f'{method_name}   a={params[0]:.5g}, b={params[1]:.5g}'
                 label = 'CCS N₂ (Å²)'
             else:
-                g, t0, d = params
-                ax.set_title(f'Blend + radial: g={g:.4g}, t₀={t0:.4g} ms, d={d:.4g}', fontsize=8)
-                predicted = tc_to_td(v_to_tc(ccs_to_v(omega, mz, z, 1, g, cal.inst, d=d), t0, cal.inst), mz, cal.inst)
-                observed = td
+                a, g, t0, d = result.blend_params
+                scale = ''
+                if cal.method == 'blend_free':
+                    scale = 'a≈0, ' if 'a' in result.bound_parameters else f'a={a:.4g}, '
+                title = (f'{method_name}   {scale}g={g:.4g}, '
+                         f't₀={t0:.4g} ms, d={d:.4g}')
                 label = 'Drift time (ms)'
             low, high = min(observed.min(), predicted.min()), max(observed.max(), predicted.max())
             ax.plot([low, high], [low, high], '--', color='gray')
@@ -412,12 +409,15 @@ class MyMainForm(QMainWindow, Ui_Form):
             point_x, point_y = observed, predicted
             ax.set_xlabel('Reference ' + label, fontsize=8)
             ax.set_ylabel('Fitted ' + label, fontsize=8)
+        r2 = f'{result.r_squared:.5f}' if np.isfinite(result.r_squared) else 'N/A'
+        title += f'\nR² = {r2}   RMSE = {result.rmse:.4g} {result.rmse_unit}   n = {len(frame)}'
+        ax.set_title(title, fontsize=8)
         for row_number, x_value, y_value in zip(frame.index, point_x, point_y):
             ax.annotate(str(row_number), (x_value, y_value), xytext=(6, 6),
                         textcoords='offset points', fontsize=8,
                         ha='left', va='bottom',
                         bbox=dict(facecolor='white', edgecolor='none', alpha=0.7, pad=0.5))
-        ax.margins(x=0.10, y=0.12)
+        ax.margins(x=0.10, y=0.18)
         ax.tick_params(labelsize=8)
         self.widget_figs_fit.canvas1.fig.set_layout_engine('tight')
         self.widget_figs_fit.canvas1.draw_idle()

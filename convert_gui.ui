@@ -389,21 +389,28 @@
          </size>
         </property>
         <property name="toolTip">
-         <string>Linear fits the selected reference CCS column against EDC-corrected dt.</string>
+         <string>reduced blend fixes a = 1 and limits t₀ to 0–0.8 ms.
+full blend fits a, g, t₀ and d with an unrestricted t₀.
+linear uses the selected reference CCS column and EDC-corrected dt.</string>
         </property>
         <item>
          <property name="text">
-          <string>Power law</string>
+          <string>power law</string>
          </property>
         </item>
         <item>
          <property name="text">
-          <string>Blend law</string>
+          <string>reduced blend</string>
          </property>
         </item>
         <item>
          <property name="text">
-          <string>Linear</string>
+          <string>full blend</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>linear</string>
          </property>
         </item>
         <property name="currentIndex">
@@ -430,7 +437,7 @@
          </size>
         </property>
         <property name="toolTip">
-         <string>Linear: fit selected reference column. Power/Blend He: built-in empirical N₂-to-He conversion.</string>
+         <string>linear fits the selected reference column. For He, power law and both blend methods use the empirical N₂-to-He conversion.</string>
         </property>
         <item>
          <property name="text">

@@ -602,17 +602,18 @@ def ccs_to_v(ccs, mz, z, a,g,inst, d=0.0):
     # d=0 recovers the original Blend velocity exactly.
     return np.exp(d / np.sqrt(charge)) * v_model(alpha,gamma,a,g,inst)
 
-def residual_blend(p, td, ccs, mz, z,inst):
-    """
-    Main fitting model using blend theory. 
-    """
-    g,t0,d = p
-    a=1    # we first fix a to 1 
+def residual_blend(p, td, ccs, mz, z, inst):
+    """Corrected-time residuals (ms) with fixed or fitted alpha scaling."""
+    a0, g, t0, d = (1.0, *p) if len(p) == 3 else p
+    velocity = ccs_to_v(ccs, mz, z, a0, g, inst, d=d)
+    return v_to_tc(velocity, t0, inst) - td_to_tc(td, mz, inst)
 
-    v_calc=ccs_to_v(ccs,mz,z,a,g,inst,d=d)
-    t_calc=inst.L_ims*1000/v_calc+t0
-    t_exp = td_to_tc(td,mz,inst)   
-    return t_calc - t_exp
+
+def _residual_blend_free(p, *args):
+    # Only even powers of a0 occur. Optimize its square so the derivative
+    # stays informative at zero and the sign does not give duplicate fits.
+    return residual_blend((np.sqrt(p[0]), *p[1:]), *args)
+
 
 """
 # Power law functions
@@ -670,11 +671,10 @@ This module provides two main classes:
    of the converted IMS spectrum.
 
 2. IMSCalibration
-   Handles calibration using reference CCS data. Three calibration models are
-   currently supported:
-       - blend theory for native protein (blend)
+   Handles calibration using reference CCS data:
+       - blend theory with fixed alpha scale (blend) or free scale and offset (blend_free)
        - power law model for simple ions (power)
-       - linear He CCS versus EDC-corrected drift time (linear)
+       - linear reference CCS versus EDC-corrected drift time (linear)
 
    After fitting, a one-dimensional interpolation function is constructed
    to convert experimental drift time directly to CCS for a specified ion
@@ -942,26 +942,15 @@ class IMSCalibration:
             raise ValueError(f'Linear calibration needs positive finite {column} values in every row (nm²).')
         return values * 100
 
-    def fit(self,method):
+    def fit(self, method):
+        """Fit the selected model and report in-sample R² and RMSE.
+
+        The fitted response is measured drift time (ms) for both Blend modes
+        and reference CCS (Å²) for Power law and Linear. The free Blend
+        parameter order is (a, g, t0, d), the original order is (g, t0, d).
         """
-        Fit the selected IMS calibration model to the reference data.
-
-        Parameters
-        ----------
-        method : {'blend', 'power', 'linear'}
-            Calibration model to use.
-
-        Returns
-        -------
-            scipy.optimize.least_squares().
-
-        Notes
-        -----
-        Unit was convented according to the dimensionless least square fit. 
-        """
-
-        if method not in ('blend', 'power', 'linear'):
-            raise ValueError("method must be 'blend', 'power' or 'linear'")
+        if method not in ('blend', 'blend_free', 'power', 'linear'):
+            raise ValueError("method must be 'blend', 'blend_free', 'power' or 'linear'")
         validate_instrument(self.inst)
         
         td = self.cal_data['dt'].to_numpy()
@@ -969,25 +958,43 @@ class IMSCalibration:
         mz = self.cal_data['m/z'].to_numpy()
         z = self.cal_data['z'].to_numpy()
 
-        if method == 'blend':
-            if len(td) < 3 or np.unique(z).size < 2:
-                raise ValueError('Blend radial fitting requires at least three calibrants '
+        if method in ('blend', 'blend_free'):
+            free = method == 'blend_free'
+            names = ('a', 'g', 't₀', 'd') if free else ('g', 't₀', 'd')
+            if len(td) < len(names) or np.unique(z).size < 2:
+                raise ValueError(f'Blend fitting requires at least {len(names)} calibrants '
                                  'covering at least two charge states.')
             mobility = ccs_to_mob(omega * 1e-20, z, cal_mu_kg(mz*z, self.inst.m_n2), self.inst)
             # Keep the alpha expansion in its real-valued gamma domain.
             upper_g = min(0.99, 0.999 / np.max(mob_to_gamma(mobility, self.inst)))
             if upper_g <= 0.05:
                 raise ValueError('Instrument settings/calibrants are outside the blend model domain.')
-            result = least_squares(residual_blend,
-                                   x0=[min(0.5, (0.05 + upper_g)/2), 0.25, 0.0],
-                                   args=(td, omega, mz, z,self.inst),
-                                   bounds=([0.05, 0.0, -20.0],
-                                           [upper_g, 0.8, 20.0]))
-            if np.linalg.matrix_rank(result.jac) < 3:
-                raise ValueError('Calibrants do not independently constrain g, t0 and d.')
+            args = (td, omega, mz, z, self.inst)
+            initial_g = min(0.5, (0.05 + upper_g) / 2)
+            if free:
+                fit = least_squares(_residual_blend_free,
+                                    x0=[1.0, initial_g, 0.25, 0.0], args=args,
+                                    bounds=([0.0, 0.05, -np.inf, -20.0],
+                                            [np.inf, upper_g, np.inf, 20.0]),
+                                    x_scale='jac', max_nfev=2000)
+                # Preserve optimizer diagnostics in their original coordinates.
+                params = np.r_[np.sqrt(fit.x[0]), fit.x[1:]]
+                result = OptimizeResult(x=params, fun=fit.fun, cost=fit.cost, success=fit.success,
+                                        message=fit.message, optimizer_result=fit)
+            else:
+                fit = least_squares(residual_blend,
+                                    x0=[initial_g, 0.25, 0.0], args=args,
+                                    bounds=([0.05, 0.0, -20.0], [upper_g, 0.8, 20.0]))
+                result = fit
+            if np.linalg.matrix_rank(fit.jac) < len(names):
+                raise ValueError('Calibrants do not independently constrain ' + ', '.join(names) + '.')
+            result.blend_params = result.x if free else np.r_[1.0, result.x]
+            result.bound_parameters = [name for name, active in zip(names, fit.active_mask) if active]
+            observed = td
         elif method == 'power':
             if np.any(td_to_tc(td, mz, self.inst) <= 0):
                 raise ValueError('Power-law fitting requires positive EDC-corrected drift times.')
+            observed = omega
             result = least_squares(residual_power,
                                    x0=[0.1, 1.0],
                                    args=(td, omega, mz, z,self.inst))
@@ -1001,13 +1008,19 @@ class IMSCalibration:
             if rank < 2:
                 raise ValueError('Linear fitting needs at least two distinct corrected drift times.')
             residual = design @ coefficients - reference_ccs
-            total = np.sum((reference_ccs - reference_ccs.mean())**2)
+            observed = reference_ccs
             result = OptimizeResult(x=coefficients, success=True, fun=residual,
-                                    message='Linear least-squares fit completed.',
-                                    r_squared=1 - np.sum(residual**2)/total if total > 0 else np.nan)
+                                    message='Linear least-squares fit completed.')
 
-        if not result.success or not np.all(np.isfinite(result.x)):
+        if not result.success or not np.all(np.isfinite(result.x)) or not np.all(np.isfinite(result.fun)):
             raise ValueError('Calibration did not converge: ' + result.message)
+        # Adding back the same EDC term to both times leaves Blend residuals unchanged.
+        result.observed = observed
+        result.predicted = observed + result.fun
+        total = np.sum((observed - observed.mean())**2)
+        result.r_squared = 1 - np.sum(result.fun**2) / total if np.ptp(observed) > 0 else np.nan
+        result.rmse = np.sqrt(np.mean(result.fun**2))
+        result.rmse_unit = 'ms' if method in ('blend', 'blend_free') else 'Å²'
         self.method = method
         self.fit_results[self.method] = result
         return result
@@ -1035,8 +1048,8 @@ class IMSCalibration:
         
         if self.method == 'power':
             return self._power_converter(mass_info)
-        elif self.method == 'blend':
-            return self._blend_converter(mass_info)  
+        elif self.method in ('blend', 'blend_free'):
+            return self._blend_converter(mass_info)
         elif self.method == 'linear':
             return self._linear_converter(mass_info)
 
@@ -1065,8 +1078,7 @@ class IMSCalibration:
         """
         
         mz,z=mass_info
-        g,t0,d=self.fit_results['blend'].x
-        a=1   # we first fix a to 1
+        a, g, t0, d = self.fit_results[self.method].blend_params
 
         omega_grid = np.linspace(100,5000,10000)   # define ccs (\\A)^2 range
         v_grid = ccs_to_v(omega_grid,*mass_info,a,g,self.inst,d=d)
@@ -1101,7 +1113,7 @@ class IMSCalibration:
                                bounds_error=False,
                                fill_value=np.nan
                                )   # interpret calibration curve: ccs=f(velocity)
-        self.fit_functions['blend']=td_to_omega
+        self.fit_functions[self.method] = td_to_omega
         return td_to_omega
 
     def _power_converter(self,mass_info):

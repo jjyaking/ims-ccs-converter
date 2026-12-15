@@ -143,7 +143,7 @@ class Ui_Form:
             QtWidgets.QHeaderView.ResizeMode.Stretch)
 
         # Designer stores visible item text; these stable IDs drive the models.
-        for index, method in enumerate(('power', 'blend', 'linear')):
+        for index, method in enumerate(('power', 'blend', 'blend_free', 'linear')):
             self.method_combo.setItemData(index, method)
         for index, gas in enumerate(('N2', 'He')):
             self.ccs_gas_combo.setItemData(index, gas)

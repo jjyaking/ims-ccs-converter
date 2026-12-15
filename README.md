@@ -23,8 +23,8 @@ button sizes, input defaults and tooltips. Changes are loaded when the app
 starts; no `pyuic6` generation step is required.
 
 Keep widget object names unchanged because `main_convert.py` uses them.
-Keep the method items in Power law / Blend law / Linear order, and the gas
-items in N₂ / He order; `convert_gui.py` assigns their model identifiers.
+Keep the methods in `power law` / `reduced blend` / `full blend` /
+`linear` order and the gases in N₂ / He order. `convert_gui.py` assigns their model identifiers.
 The plot areas appear as plain QWidget placeholders in Designer.
 `convert_gui.py` replaces them with Matplotlib widgets at runtime and adds
 font/control scaling, matching rounded load/save buttons, and table-header
@@ -59,7 +59,11 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
 2. Open **Instrument settings** and enter the acquisition values from the
    instrument's `.extern` file. Initial values are illustrative defaults,
    not values read from your data file.
-3. Select **Power law**, **Blend law**, or **Linear**. Power/Blend are models calibrated in N₂. Use **CCS output** to select N₂ or He.
+3. Select **power law**, **reduced blend**, **full blend**, or **linear**.
+   **reduced blend** fixes a = 1 and limits t₀ to 0–0.8 ms. **full blend**
+   fits a, g, t₀ and d together with no limit on t₀. Both include the radial
+   charge correction. Power and both Blend options use N₂ references.
+   Use **CCS output** to select N₂ or He.
    Linear fits the selected reference column against EDC-corrected drift time;
    JACS 2025 Supporting Information, Figure S1 uses He. Power/Blend He output applies
    the built-in empirical N₂-to-He conversion after calibration.
@@ -133,7 +137,7 @@ To run the example:
 2. Open **Instrument settings**, click **Load settings…**, select
    `Example/instrument_settings.json`, and click **OK** to apply the settings.
 3. Click **Load calibration** and select `Example/ccs_calibration.csv`. Leave
-   all nine **Use** boxes checked. Select **Power law** and **CCS output: N₂**,
+   all nine **Use** boxes checked. Select **power law** and **CCS output: N₂**,
    then click **Fit calibration**.
 4. Click **Load .raw** and select the complete
    `Example/UB_IMS_MS_300-4000.raw` folder, not an individual file inside it.
@@ -213,6 +217,30 @@ A partial set of IMS sidecars or an IMS decoding error still raises an error;
 the automatic fallback does not conceal damaged or unsupported IMS data.
 The mzML reader is unchanged and still requires drift-time spectra.
 
+## Reading the calibration plot
+
+The title shows the fitted coefficients, R², root mean square error (RMSE)
+and the number of checked calibrants (`n`).
+
+| Method | Response used for R² and RMSE | RMSE unit |
+| --- | --- | --- |
+| power law | Reference N₂ CCS | Å² |
+| reduced blend and full blend | Measured drift time | ms |
+| linear | Reference CCS for the selected gas | Å² |
+
+For observed values $y_i$ and fitted values $\hat y_i$, the statistics are
+
+$$
+R^2 = 1 - \frac{\sum_i (y_i-\hat y_i)^2}{\sum_i (y_i-\bar y)^2},
+\qquad
+\mathrm{RMSE} = \sqrt{\frac{1}{n}\sum_i (y_i-\hat y_i)^2}.
+$$
+
+R² is shown as **N/A** for a constant response. Both statistics describe the
+fit to the selected calibrants. Compare methods on the same response, gas and
+calibrant set. A lower training error with an extra parameter does not establish
+better CCS predictions for new ions.
+
 ## Linear calibration
 
 Following Figure S1 of the Supporting Information to
@@ -284,11 +312,11 @@ Unfolding and Compaction of Cytochrome c in the Same Aqueous Solutions.”
 
 ## Appendix: Background of the calibration methods
 
-This appendix introduces the physical and empirical basis of the three
-calibration methods. Equations, units, and fitted parameters correspond to the
+This appendix describes three calibration models. The Blend model has two
+fitting options. Equations, units, and fitted parameters correspond to the
 implementation in [`calibration_ccs_function.py`](calibration_ccs_function.py).
 
-All three methods relate the measured drift time to reference collision cross
+All three models relate the measured drift time to reference collision cross
 sections (CCS), denoted by $\Omega$. The application uses an
 EDC correction to remove an m/z-dependent contribution to the measured time:
 
@@ -442,26 +470,41 @@ coulombs, $q=ze$, its coefficient must be rescaled:
 $d_{\mathrm{code}}=d_{\mathrm{SI}}/\sqrt{e}$.
 The factor multiplies **velocity**, not drift time or CCS directly.
 
-**The application fixes $a=1$ and fits $g$, $t_0$, and $d$** (stored in that
-order in `fit_results['blend'].x`). It minimizes corrected-time residuals using
+Both Blend options minimize residuals in EDC-corrected time using
 
 $$
 t_{c,\mathrm{model}} = \frac{1000L_{\mathrm{IMS}}}
-{\exp(d/\sqrt{z})\bar v_{\mathrm{blend}}(\alpha,g\gamma)} + t_0.
+{\exp(d/\sqrt{z})\bar v_{\mathrm{blend}}(a\alpha,g\gamma)} + t_0.
 $$
 
 Here $L_{\mathrm{IMS}}$ is in meters, velocity is in m/s, and $t_0$ is in ms.
-Setting $d=0$ recovers the uncorrected velocity model. The fit starts at $d=0$
-and allows both signs, bounded to $[-20,20]$ as an implementation safeguard
-against extreme exponential scaling; this is not a literature-derived physical
-bound. The time offset is constrained to $0 \le t_0 \le 0.8$ ms. This is a
-chosen fitting bound, not a one-standard-deviation interval; the cited SYNAPT G2
-study gives an expected offset of approximately 0.6 ms without specifying a
-standard deviation for that expectation. The bounds on $g$ are unchanged. At least three
-calibrants spanning two or more charge states are required; a rank-deficient
-fit is rejected. Meeting these checks does not establish calibration accuracy.
-The calibration plot displays all three fitted parameters. Refit existing
-calibrations after updating; previous two-parameter Blend results are not reused.
+The plot adds the EDC contribution back to the fitted times for comparison
+with the measured drift times. This leaves each residual unchanged.
+
+- **reduced blend** (`fit('blend')`) fixes $a=1$ and fits $(g,t_0,d)$ with
+  $0 \le t_0 \le 0.8$ ms and requires at least three calibrants. The interval
+  is an application setting. The cited SYNAPT G2 study gives an expected
+  offset of approximately 0.6 ms without specifying a standard deviation
+  for that expectation.
+- **full blend** (`fit('blend_free')`) fits $(a,g,t_0,d)$ with an
+  unrestricted offset $t_0$. The velocity depends only on even powers of
+  $a$, so the optimizer uses $a^2 \ge 0$ and reports the nonnegative
+  $a$. At least four calibrants are required. Inspect the fitted offset
+  against the acquisition conditions, especially if it falls outside the
+  original interval.
+
+The full model starts at $a=1$. If the fitted scale is close to zero,
+the fitted $a\alpha$ term is near zero. Compare the two options on held-out
+calibrants and check the instrument settings before interpreting the fitted
+scale. A positive lower bound can move the estimate to that limit without
+providing evidence for a nonzero value. The two options also differ in their
+$t_0$ bounds, so the change in fit quality can reflect both choices.
+
+Each method returns the parameters in the order shown in `result.x`. Both
+require at least two charge states and a full-rank fit in the optimized
+coordinates. Both keep $0.05 \le g \le \min(0.99,0.999/\max_i\gamma_i)$
+to preserve the model domain and $-20 \le d \le 20$ to limit exponential
+scaling. Setting $d=0$ removes the radial correction.
 
 For a target m/z and charge, the application evaluates the model over a CCS
 grid, adds the EDC contribution back to obtain predicted measured times, and
