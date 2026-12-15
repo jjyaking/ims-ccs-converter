@@ -56,9 +56,14 @@ The older `imsConvert.ui` is a legacy TOF layout and is not loaded by this app.
    **Add row** inserts a checked row. **Remove row** deletes rows containing
    highlighted cells. Click **Fit calibration** to apply your changes.
 
-2. Open **Instrument settings** and enter the acquisition values from the
-   instrument's `.extern` file. Initial values are illustrative defaults,
-   not values read from your data file.
+2. Open **Instrument settings** and enter the acquisition values or load
+   the matching settings JSON. The app starts with illustrative defaults.
+   Enter the applied **IMS wave height (V)** from `_extern.inf` once.
+   For a 40 V acquisition, enter **40**. The **Voltage factor (Blend)**
+   slider starts at **0.414**, giving an estimated on-axis amplitude of
+   **16.56 V**. Drag to preview the amplitude or use the arrow keys to
+   adjust the factor by 0.001. Both Blend methods use this factor.
+   Click **OK** to apply the settings and refit any loaded calibration.
 3. Select **power law**, **reduced blend**, **full blend**, or **linear**.
    **reduced blend** fixes a = 1 and limits t₀ to 0–0.8 ms. **full blend**
    fits a, g, t₀ and d together with no limit on t₀. Both include the radial
@@ -128,7 +133,9 @@ files for trying the complete workflow:
 | File | Purpose |
 | --- | --- |
 | [`ccs_calibration.csv`](Example/ccs_calibration.csv) | Nine calibration rows, including nitrogen and helium reference CCS values. Keep the column headers unchanged. |
-| [`instrument_settings.json`](Example/instrument_settings.json) | Instrument settings that can be loaded through the settings dialog. |
+| [`instrument_settings.json`](Example/instrument_settings.json) | Instrument settings for the nine-row calibration example. |
+| [`ccs_calibration_poly-alanine_neg.csv`](Example/ccs_calibration_poly-alanine_neg.csv) | 25 negative-mode polyalanine calibrants for testing both Blend methods. |
+| [`instrument_settings_poly-alanine_neg.json`](Example/instrument_settings_poly-alanine_neg.json) | Matching polyalanine settings (40 V, 1300 m/s, 283 Pa). |
 | [`UB_IMS_MS_300-4000.raw/`](Example/UB_IMS_MS_300-4000.raw/) | Ubiquitin RAW acquisition for testing direct RAW loading and plotting. |
 
 To run the example:
@@ -394,7 +401,41 @@ V(x,t) = V_0\cos(kx-\omega t+\delta),
 \qquad k=\frac{2\pi}{\lambda},\quad \omega=kv_w,
 $$
 
-where $V_0$ is the wave amplitude, $\lambda$ its wavelength, and $v_w$ its speed.
+where $V_0$ is the estimated on-axis potential amplitude, $\lambda$ is the
+wavelength and $v_w$ is the wave speed.
+
+#### From applied wave height to on-axis amplitude
+
+For comparison, a SYNAPT G2 single-sine estimate can be derived from the
+axial electric field in [Mortensen, Chapter 8, Eq. 3 and Table 8.1](https://escholarship.org/content/qt1j71v8cz/qt1j71v8cz.pdf#page=135).
+For applied wave height $H$ in volts, the SIMION fit gives field amplitude
+$A=(213.5\,\mathrm{m}^{-1})H$ and spatial angular frequency
+$\theta=519.5\,\mathrm{m}^{-1}$. Integrating the field gives the
+following potential amplitude for the single-sine model.
+
+$$
+V_0 = \frac{A}{\theta} = \frac{213.5}{519.5}H
+\approx 0.410972\,H.
+$$
+
+The app uses $V_0=fH$ with a **session default of $f=0.414$**. The
+single-sine estimate above is provided for comparison. The selected
+wavelength sets $k=2\pi/\lambda$ in the Blend equations. The app stores
+the applied height as `w_height` and applies the factor once in
+`mob_to_gamma` for fitting and CCS conversion. Power law and linear
+calculations are unchanged.
+
+The slider covers 0.001 to 1.000. After you click **OK**, the value
+persists until you change it or restart the app. Saving an instrument
+JSON omits `voltage_factor`. Loading a JSON leaves the slider unchanged,
+including when an older file contains this field. Set the factor to
+**1.000** to use the applied height directly. Changing the factor can
+rescale the fitted $g$ because the model uses $gV_0$. The limits on $g$
+still apply, so a fit near a limit can also change its residuals and CCS
+predictions. Compare fitted $g$ values using the same voltage convention.
+
+#### Ion motion and calibration
+
 With ion mobility $K$, ion mass $m$ in kg, and charge $q=ze$, the equation of
 motion is
 

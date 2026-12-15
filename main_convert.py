@@ -366,7 +366,9 @@ class MyMainForm(QMainWindow, Ui_Form):
         ui = Ui_InstrumentDialog()
         ui.setupUi(dialog, self.instrument)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.instrument = SimpleNamespace(**{key: widget.value() for key, widget in ui.inputs.items()})
+            self.instrument = SimpleNamespace(
+                voltage_factor=ui.voltage_factor,
+                **{key: widget.value() for key, widget in ui.inputs.items()})
             self.calibration_method_changed()
 
     def plot_calibration(self):

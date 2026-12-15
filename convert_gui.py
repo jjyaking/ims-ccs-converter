@@ -9,8 +9,10 @@ from PyQt6 import QtCore, QtGui, QtWidgets, uic
 UI_DIRECTORY = Path(__file__).resolve().parent
 try:
     from .mplwidget1 import MplWidget1
+    from .calibration_ccs_function import SYNAPT_G2_VOLTAGE_FACTOR, wave_amplitude
 except ImportError:
     from mplwidget1 import MplWidget1
+    from calibration_ccs_function import SYNAPT_G2_VOLTAGE_FACTOR, wave_amplitude
 
 
 class _CalibrationPlot(MplWidget1):
@@ -180,7 +182,8 @@ class Ui_Form:
 
 class Ui_InstrumentDialog:
     """Load the Designer dialog and populate the current instrument settings."""
-    labels = {'w_height': 'Wave voltage (V)', 'w_v': 'Wave velocity (m/s)',
+    # Only these acquisition parameters are stored in settings files.
+    labels = {'w_height': 'IMS wave height (V)', 'w_v': 'Wave velocity (m/s)',
               'P_ims': 'Gas pressure (Pa)', 'T_ims': 'Temperature (K)',
               'lam': 'Wave wavelength (m)', 'L_ims': 'IMS length (m)',
               'm_n2': 'Gas mass (Da)', 'C_EDC': 'EDC coefficient'}
@@ -194,10 +197,24 @@ class Ui_InstrumentDialog:
             widget = getattr(dialog, 'instrument_' + name + '_input')
             widget.setValue(getattr(instrument, name))
             self.inputs[name] = widget
+        factor = getattr(instrument, 'voltage_factor', SYNAPT_G2_VOLTAGE_FACTOR)
+        dialog.voltage_factor_slider.setValue(round(factor * 1000))
+        self.inputs['w_height'].valueChanged.connect(self.update_amplitude)
+        dialog.voltage_factor_slider.valueChanged.connect(self.update_amplitude)
+        self.update_amplitude()
         dialog.buttonBox.accepted.connect(dialog.accept)
         dialog.buttonBox.rejected.connect(dialog.reject)
         dialog.load_settings_button.clicked.connect(self.load_settings)
         dialog.save_settings_button.clicked.connect(self.save_settings)
+
+    @property
+    def voltage_factor(self):
+        return self.dialog.voltage_factor_slider.value() / 1000
+
+    def update_amplitude(self):
+        v0 = wave_amplitude(self.inputs['w_height'].value(), self.voltage_factor)
+        self.dialog.factor_value_label.setText(f'{self.voltage_factor:.3f}')
+        self.dialog.amplitude_label.setText(f'V₀ ≈ {v0:.3f} V')
 
     def save_settings(self):
         filename, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -211,7 +228,8 @@ class Ui_InstrumentDialog:
                 name: widget.value() for name, widget in self.inputs.items()}}
             Path(filename).write_text(json.dumps(payload, indent=2, allow_nan=False) + '\n', encoding='utf-8')
             self.settings_path = filename
-            self.dialog.settings_status.setText('Saved: ' + Path(filename).name)
+            self.dialog.settings_status.setText(
+                f'Saved {Path(filename).name}. The Blend factor applies only to this session.')
         except (OSError, ValueError) as error:
             QtWidgets.QMessageBox.warning(self.dialog, 'Cannot save settings', str(error))
 
@@ -225,8 +243,11 @@ class Ui_InstrumentDialog:
             if not isinstance(payload, dict) or payload.get('version') != 1:
                 raise ValueError('Unsupported instrument settings file version.')
             settings = payload.get('settings')
+            # Ignore the legacy field so loading a file leaves the slider alone.
+            if isinstance(settings, dict):
+                settings.pop('voltage_factor', None)
             if not isinstance(settings, dict) or set(settings) != set(self.inputs):
-                raise ValueError('The file must contain all eight instrument settings.')
+                raise ValueError('Missing or unknown instrument settings.')
             # Validate everything before applying: spin boxes otherwise silently clamp values.
             for name, widget in self.inputs.items():
                 value = settings[name]

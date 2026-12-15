@@ -546,7 +546,30 @@ def process_mzml_imsms(
 cal_mu_kg= lambda M1,M2: M1*M2/(M1+M2)*u   # in kg
 ccs_to_mob = lambda x,z,mu,inst: (3*z*e)/(16*inst.P_ims*x)*np.sqrt(2*np.pi*kb*inst.T_ims/mu)     # K in m^2/(V s), x in m^2
 mob_to_alpha = lambda x,mz,inst: 2*np.pi*inst.w_v/inst.lam*x*mz*u/e
-mob_to_gamma = lambda x,inst: 2*np.pi*inst.w_height/(inst.w_v*inst.lam)*x
+
+# Session default for V0 / applied wave height. See README for the G2 model estimate.
+SYNAPT_G2_VOLTAGE_FACTOR = 0.414
+
+
+def _validate_voltage_factor(voltage_factor):
+    if (isinstance(voltage_factor, (bool, np.bool_)) or
+            not isinstance(voltage_factor, (int, float, np.integer, np.floating)) or
+            not np.isfinite(voltage_factor) or voltage_factor <= 0):
+        raise ValueError('Voltage factor must be a positive finite number.')
+
+
+def wave_amplitude(w_height, voltage_factor=SYNAPT_G2_VOLTAGE_FACTOR):
+    """Estimate on-axis V0 (V) from the applied IMS wave height (V)."""
+    _validate_voltage_factor(voltage_factor)
+    return w_height * voltage_factor
+
+
+def mob_to_gamma(x, inst):
+    """Dimensionless Blend gamma with an optional session voltage factor."""
+    v0 = wave_amplitude(inst.w_height, getattr(inst, 'voltage_factor', SYNAPT_G2_VOLTAGE_FACTOR))
+    return 2 * np.pi * v0 / (inst.w_v * inst.lam) * x
+
+
 td_to_tc = lambda x,mz,inst: x -  inst.C_EDC/ 1000 * np.sqrt(mz)
 tc_to_td = lambda tc,mz,inst: tc + inst.C_EDC / 1000 * np.sqrt(mz)
 tc_to_v = lambda tc,t0,inst: inst.L_ims*1000/(tc-t0)    # tc in ms 
@@ -1134,7 +1157,8 @@ class IMSCalibration:
 CALIBRATION_COLUMNS = ('dt', 'm/z', 'z', 'ccs N2')
 INSTRUMENT_DEFAULTS = dict(w_height=35.0, w_v=900.0, P_ims=194.0,
                            T_ims=300.0, lam=0.012, L_ims=0.254,
-                           m_n2=28.0134, C_EDC=1.5800)
+                           m_n2=28.0134, C_EDC=1.5800,
+                           voltage_factor=SYNAPT_G2_VOLTAGE_FACTOR)
 
 
 def default_instrument():
@@ -1144,6 +1168,9 @@ def default_instrument():
 
 def validate_instrument(inst):
     for name in INSTRUMENT_DEFAULTS:
+        if name == 'voltage_factor':
+            _validate_voltage_factor(getattr(inst, name, SYNAPT_G2_VOLTAGE_FACTOR))
+            continue
         value = getattr(inst, name)
         if not np.isfinite(value) or value < 0 or (name != 'C_EDC' and value == 0):
             raise ValueError(f'Invalid instrument parameter: {name}')
